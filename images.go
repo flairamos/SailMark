@@ -25,6 +25,7 @@ import (
 	"gioui.org/widget"
 	"github.com/yuin/goldmark/ast"
 	mdtext "github.com/yuin/goldmark/text"
+	"golang.org/x/image/draw"
 )
 
 type docImage struct {
@@ -231,7 +232,7 @@ func (a *App) resolveImageSrc(src string) (string, bool, error) {
 	return filepath.Clean(src), false, nil
 }
 
-func (a *App) imageFor(src string) (*imageEntry, string) {
+func (a *App) imageFor(src string, maxWidth int) (*imageEntry, string) {
 	resolved, remote, err := a.resolveImageSrc(src)
 	if err != nil {
 		return &imageEntry{err: err}, src
@@ -258,9 +259,32 @@ func (a *App) imageFor(src string) (*imageEntry, string) {
 		a.images[resolved] = e
 		return e, resolved
 	}
+	// Screenshots are often 2-4x larger than the widest place they can be
+	// shown. Keeping the decoded full-size bitmap costs 4 bytes per pixel, so
+	// a handful of tall screenshots is enough to spend hundreds of megabytes;
+	// scaling to the display width keeps them sharp and much smaller.
+	if maxWidth > 0 && img.Bounds().Dx() > maxWidth {
+		img = downscaleImage(img, maxWidth)
+	}
 	e := &imageEntry{img: img, op: paint.NewImageOp(img)}
 	a.images[resolved] = e
 	return e, resolved
+}
+
+// downscaleImage shrinks an image so its width does not exceed maxWidth.
+func downscaleImage(src image.Image, maxWidth int) image.Image {
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= maxWidth || w <= 0 {
+		return src
+	}
+	nh := h * maxWidth / w
+	if nh < 1 {
+		nh = 1
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, maxWidth, nh))
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), src, b, draw.Src, nil)
+	return dst
 }
 
 type imageVisual struct {
@@ -283,7 +307,7 @@ func (a *App) layoutImages(gtx layout.Context, images []docImage, width int, cen
 	rowMode := len(images) > 1
 	sumPct := 0
 	for _, img := range images {
-		entry, path := a.imageFor(img.Src)
+		entry, path := a.imageFor(img.Src, gtx.Dp(unit.Dp(900)))
 		v := imageVisual{item: img, entry: entry, path: path}
 		if entry.err != nil {
 			v.w = width

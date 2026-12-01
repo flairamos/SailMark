@@ -316,7 +316,11 @@ func (a *App) layoutTOC(gtx layout.Context) layout.Dimensions {
 	// them with the current scroll keeps the highlight in sync even when the
 	// scroll position just settled and no further frame was scheduled.
 	a.tocCurrent = -1
-	if len(a.tocTops) == len(a.tocEntries) {
+	if a.tocPicked >= 0 && a.tocPicked < len(a.tocEntries) {
+		// A click on an entry keeps that entry highlighted even when the
+		// document is already scrolled to its end and cannot move further.
+		a.tocCurrent = a.tocPicked
+	} else if len(a.tocTops) == len(a.tocEntries) {
 		limit := a.scroll + gtx.Constraints.Max.Y/4
 		for ei, top := range a.tocTops {
 			if top >= 0 && top <= limit {
@@ -330,7 +334,8 @@ func (a *App) layoutTOC(gtx layout.Context) layout.Dimensions {
 	// active entry left the visible range, so manually browsing the outline
 	// is not fought over.
 	headerH := gtx.Dp(unit.Dp(46))
-	listH := gtx.Constraints.Max.Y - headerH
+	listInset := gtx.Dp(unit.Dp(6))
+	listH := gtx.Constraints.Max.Y - headerH - listInset
 	entryH := gtx.Dp(unit.Dp(30))
 	if a.tocCurrent != a.tocShown {
 		a.tocShown = a.tocCurrent
@@ -385,14 +390,19 @@ func (a *App) layoutTOC(gtx layout.Context) layout.Dimensions {
 
 	lc := gtx
 	lc.Constraints.Min = image.Pt(w, 0)
-	lc.Constraints.Max = image.Pt(w, gtx.Constraints.Max.Y-headerH)
+	lc.Constraints.Max = image.Pt(w, listH)
 	lo := op.Offset(image.Pt(0, headerH)).Push(gtx.Ops)
+	// Clip the list to its own area: without this the first and last entries
+	// are drawn over the header and the status bar, and the last entry ends up
+	// half hidden and hard to click.
+	listClip := clip.Rect(image.Rect(0, 0, w, listH)).Push(gtx.Ops)
 	if len(a.tocEntries) == 0 {
 		a.drawLabel(lc, "文档中没有标题", textStyle{size: unit.Sp(12.5), color: colTextFaint}, gtx.Dp(unit.Dp(16)), gtx.Dp(unit.Dp(14)))
 	} else {
 		a.tocList.Axis = layout.Vertical
 		a.tocList.Layout(lc, len(a.tocEntries), a.layoutTOCEntry)
 	}
+	listClip.Pop()
 	lo.Pop()
 	return layout.Dimensions{Size: image.Pt(w, gtx.Constraints.Max.Y)}
 }
@@ -401,6 +411,7 @@ func (a *App) layoutTOCEntry(gtx layout.Context, i int) layout.Dimensions {
 	ent := a.tocEntries[i]
 	btn := &a.tocClicks[i]
 	if btn.Clicked(gtx) {
+		a.tocPicked = i
 		a.tocJump = i
 		gtx.Execute(op.InvalidateCmd{})
 	}
@@ -462,6 +473,8 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 	// Gio's layout.List convention.
 	if d := a.viewportScroll.Update(gtx.Metric, gtx.Source, gtx.Now, gesture.Vertical, pointer.ScrollRange{}, a.scrollRange()); d != 0 {
 		a.scroll += d
+		// Scrolling the document resumes scroll-based highlighting.
+		a.tocPicked = -1
 		gtx.Execute(op.InvalidateCmd{})
 	}
 	maxScroll := 0

@@ -81,6 +81,7 @@ type App struct {
 	tocTops    []int
 	tocCurrent int
 	tocShown   int
+	tocPicked  int
 	tocJump    int
 
 	viewportClick  gesture.Click
@@ -135,6 +136,7 @@ func main() {
 		findCur:            -1,
 		pendingScrollBlock: -1,
 		tocCurrent:         -1,
+		tocPicked:          -1,
 		tocJump:            -1,
 		dialogCh:           make(chan dialogResult, 1),
 	}
@@ -424,6 +426,7 @@ func (a *App) openPath(path string) error {
 	a.blockRects = a.blockRects[:0]
 	a.images = nil
 	a.tocJump = -1
+	a.tocPicked = -1
 	a.rebuildTOC()
 	a.setStatus("已打开 "+filepath.Base(path), 0)
 	a.updateTitle()
@@ -575,6 +578,7 @@ func (a *App) closeDoc() {
 	a.tocClicks = a.tocClicks[:0]
 	a.tocTops = a.tocTops[:0]
 	a.tocCurrent = -1
+	a.tocPicked = -1
 	a.tocJump = -1
 	a.setStatus("文件已关闭", 0)
 	a.updateTitle()
@@ -786,12 +790,14 @@ func (a *App) rebuildTOC() {
 	a.tocTops = a.tocTops[:0]
 	a.tocCurrent = -1
 	a.tocShown = -2
+	a.tocPicked = -1
 }
 
 func (a *App) updateFind(q string) {
 	a.findQuery = q
 	a.findMatches = a.findMatches[:0]
 	a.findCur = -1
+	a.tocPicked = -1
 	if q == "" || a.doc == nil {
 		a.pendingScrollBlock = -1
 		a.invalidate()
@@ -858,6 +864,7 @@ func (a *App) findNext(dir int) {
 	}
 	a.findCur = (a.findCur + dir + len(a.findMatches)) % len(a.findMatches)
 	a.pendingScrollBlock = a.findMatches[a.findCur].Block
+	a.tocPicked = -1
 	a.setStatus(fmt.Sprintf("第 %d/%d 个结果", a.findCur+1, len(a.findMatches)), 0)
 	a.invalidate()
 }
@@ -892,6 +899,8 @@ func (a *App) handleViewportClick(gtx layout.Context) {
 		if ev.Kind != gesture.KindPress || a.modal != nil {
 			continue
 		}
+		// Clicking in the document resumes scroll-based outline highlighting.
+		a.tocPicked = -1
 		p := ev.Position
 		if a.editIdx >= 0 && p.In(a.editRect) {
 			continue

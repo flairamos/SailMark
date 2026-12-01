@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 	"image"
@@ -64,11 +64,11 @@ func TestResolveImageSrc(t *testing.T) {
 }
 
 func TestStripHTMLText(t *testing.T) {
-	got, ok := stripHTMLToText(`<p align="center"><strong>自愿赠与，感谢支持！</strong></p>`)
+	got, ok := stripHTMLToText(`<p align="center"><strong>鑷効璧犱笌锛屾劅璋㈡敮鎸侊紒</strong></p>`)
 	if !ok {
 		t.Fatal("expected html text")
 	}
-	if got != "**自愿赠与，感谢支持！**" {
+	if got != "**鑷効璧犱笌锛屾劅璋㈡敮鎸侊紒**" {
 		t.Fatalf("got %q", got)
 	}
 	if _, ok := stripHTMLToText("plain markdown"); ok {
@@ -104,14 +104,14 @@ func TestImageLoadAndCache(t *testing.T) {
 	}
 	f.Close()
 	a := &App{path: filepath.Join(dir, "note.md")}
-	entry, resolved := a.imageFor("dot.png")
+	entry, resolved := a.imageFor("dot.png", 0)
 	if entry.err != nil {
 		t.Fatalf("load error: %v (%s)", entry.err, resolved)
 	}
 	if entry.img.Bounds().Dx() != 2 || entry.img.Bounds().Dy() != 2 {
 		t.Fatalf("bounds = %v", entry.img.Bounds())
 	}
-	if again, _ := a.imageFor("dot.png"); again != entry {
+	if again, _ := a.imageFor("dot.png", 0); again != entry {
 		t.Fatal("image should be cached")
 	}
 }
