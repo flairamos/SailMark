@@ -467,7 +467,14 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 	if a.findOpen {
 		topOffset += gtx.Dp(unit.Dp(52))
 	}
-	a.viewportRect = image.Rect(0, topOffset, size.X, topOffset+size.Y)
+	// Window-space rectangle of the viewport, used to tell clicks inside the
+	// document from clicks on the menu, outline or status bar. With the
+	// outline open the viewport starts to the right of it.
+	x0 := 0
+	if a.tocOpen {
+		x0 = gtx.Dp(unit.Dp(268))
+	}
+	a.viewportRect = image.Rect(x0, topOffset, x0+size.X, topOffset+size.Y)
 
 	// Consume wheel events. Positive delta scrolls content upward, matching
 	// Gio's layout.List convention.
@@ -484,8 +491,9 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 	a.scroll = clamp(a.scroll, 0, maxScroll)
 
 	area := clip.Rect(image.Rectangle{Max: size}).Push(gtx.Ops)
-	a.viewportClick.Add(gtx.Ops)
+	a.viewportDrag.Add(gtx.Ops)
 	a.viewportScroll.Add(gtx.Ops)
+	a.selSpans = a.selSpans[:0]
 
 	if a.docOpen && a.doc != nil {
 		topPad := gtx.Dp(unit.Dp(20))
@@ -564,7 +572,7 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 				dims = a.layoutEditCard(gtx, i, contentW)
 				a.editRect = a.editRect.Add(image.Pt(x, screenTop))
 			} else {
-				dims = a.layoutBlock(gtx, i, contentW)
+				dims = a.layoutBlock(gtx, i, contentW, image.Pt(x, screenTop))
 			}
 			offset.Pop()
 			if dims.Size.Y > 0 {
@@ -673,8 +681,8 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 		fillRRect(gtx.Ops, image.Rect(x, ty, x+gtx.Dp(unit.Dp(4)), ty+thumb), 2, colBorder)
 	}
 
-	// Click handling happens after layout so the hit rectangles are current.
-	a.handleViewportClick(gtx)
+	// Pointer handling happens after layout so the hit rectangles are current.
+	a.handleViewportPointer(gtx)
 
 	if a.editFocusPending && a.editIdx >= 0 && !a.editRect.Empty() {
 		gtx.Execute(key.FocusCmd{Tag: &a.blockEditor})
@@ -708,8 +716,8 @@ func (a *App) layoutWelcome(gtx layout.Context, size image.Point) {
 
 	a.drawLabel(gtx, "SailMark", textStyle{size: unit.Sp(30), bold: true, color: colText}, x+pad, y+pad+gtx.Dp(unit.Dp(62)))
 	a.drawLabel(gtx, "轻量、专注的 Markdown 编辑器", textStyle{size: unit.Sp(14.5), color: colTextMuted}, x+pad, y+pad+gtx.Dp(unit.Dp(104)))
-	a.drawLabel(gtx, "打开文件后，点击任意段落即可编辑；点击空白处恢复渲染。", textStyle{size: unit.Sp(13), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(132)))
-	a.drawLabel(gtx, "Ctrl+O 打开  ·  Ctrl+S 保存  ·  Ctrl+F 查找  ·  Ctrl+T 目录", textStyle{size: unit.Sp(12.5), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(154)))
+	a.drawLabel(gtx, "打开文件后，双击任意段落即可编辑；拖动可选择文本，Ctrl+C 复制纯文本。", textStyle{size: unit.Sp(13), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(132)))
+	a.drawLabel(gtx, "Ctrl+O 打开  ·  Ctrl+S 保存  ·  Ctrl+F 查找  ·  Ctrl+T 目录  ·  Ctrl+C 复制", textStyle{size: unit.Sp(12.5), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(154)))
 
 	btnW := gtx.Dp(unit.Dp(188))
 	btnH := gtx.Dp(unit.Dp(40))
@@ -813,9 +821,12 @@ func (a *App) estimateBlockHeight(gtx layout.Context, b *Block, width int) int {
 	case kindRule:
 		return gtx.Dp(unit.Dp(28))
 	case kindCode:
-		lines := 1 + strings.Count(display.Code, "\n")
+		if display.Code == nil {
+			return gtx.Dp(unit.Dp(44))
+		}
+		lines := 1 + strings.Count(display.Code.Code, "\n")
 		h := gtx.Dp(unit.Dp(16+28)) + lines*gtx.Sp(unit.Sp(21))
-		if strings.TrimSpace(display.CodeLang) != "" {
+		if strings.TrimSpace(display.Code.CodeLang) != "" {
 			h += gtx.Sp(unit.Sp(19))
 		}
 		return h
@@ -859,11 +870,15 @@ func (a *App) estimateBlockHeight(gtx layout.Context, b *Block, width int) int {
 	}
 
 	textW := 0
+	// The two widths do not depend on the character, so they are measured
+	// once instead of once per rune.
+	cjkW := gtx.Sp(size)
+	latinW := gtx.Sp(unit.Sp(float32(size) * 0.52))
 	for _, r := range display.Plain {
 		if isCJK(r) {
-			textW += gtx.Sp(size)
+			textW += cjkW
 		} else {
-			textW += gtx.Sp(unit.Sp(float32(size) * 0.52))
+			textW += latinW
 		}
 	}
 	lines := 1

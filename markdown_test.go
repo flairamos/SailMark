@@ -12,11 +12,11 @@ func TestCodeBlockText(t *testing.T) {
 	if b.Kind != kindCode {
 		t.Fatalf("kind = %v", b.Kind)
 	}
-	if b.Display.Code != "func main() {\n    fmt.Println(\"Hello\")\n}" {
-		t.Fatalf("code = %q", b.Display.Code)
+	if b.Display.Code.Code != "func main() {\n    fmt.Println(\"Hello\")\n}" {
+		t.Fatalf("code = %q", b.Display.Code.Code)
 	}
-	if b.Display.CodeLang != "go" {
-		t.Fatalf("lang = %q", b.Display.CodeLang)
+	if b.Display.Code.CodeLang != "go" {
+		t.Fatalf("lang = %q", b.Display.Code.CodeLang)
 	}
 }
 
@@ -56,6 +56,27 @@ func TestRemoveBlock(t *testing.T) {
 	doc.removeBlock(0)
 	if len(doc.Blocks) != 1 {
 		t.Fatalf("last block removed, blocks = %d", len(doc.Blocks))
+	}
+}
+
+// A fence with no code and no language has nothing to render, so editing it
+// away should delete the block instead of leaving an empty frame.
+func TestIsEmptyCodeBlock(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"```\n```", true},
+		{"```\n\n```", true},
+		{"```go\n```", false},
+		{"```\nfmt.Println(1)\n```", false},
+		{"", false},
+		{"para", false},
+	}
+	for _, c := range cases {
+		if got := isEmptyCodeBlock(c.raw); got != c.want {
+			t.Fatalf("isEmptyCodeBlock(%q) = %v, want %v", c.raw, got, c.want)
+		}
 	}
 }
 
@@ -137,7 +158,7 @@ func TestTablePlain(t *testing.T) {
 }
 
 func TestInlineStyles(t *testing.T) {
-	segs := parseInlineSegs("~~strike~~ **bold** *italic* `code` [link](x)")
+	_, segs := parseInlineSegs("~~strike~~ **bold** *italic* `code` [link](x)")
 	var strike, bold, italic, code, link bool
 	for _, s := range segs {
 		strike = strike || s.Style.Strike
@@ -148,6 +169,25 @@ func TestInlineStyles(t *testing.T) {
 	}
 	if !(strike && bold && italic && code && link) {
 		t.Fatalf("styles strike=%v bold=%v italic=%v code=%v link=%v segs=%+v", strike, bold, italic, code, link, segs)
+	}
+}
+
+func TestSegmentsDescribePlainText(t *testing.T) {
+	doc := parseDocument("# Head **ing**\n\nbody [link](x) and `code`\n\n> quoted\n\n- item\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n")
+	for _, b := range doc.Blocks {
+		if b.Display == nil || len(b.Display.Segs) == 0 {
+			continue
+		}
+		var sb strings.Builder
+		for _, s := range b.Display.Segs {
+			if s.TextStart < 0 || s.TextEnd > int32(len(b.Display.Plain)) || s.TextStart > s.TextEnd {
+				t.Fatalf("segment range %d..%d is outside the plain text %q", s.TextStart, s.TextEnd, b.Display.Plain)
+			}
+			sb.WriteString(b.Display.Plain[s.TextStart:s.TextEnd])
+		}
+		if sb.String() != b.Display.Plain {
+			t.Fatalf("segments do not add up to the plain text:\n %q\n %q", sb.String(), b.Display.Plain)
+		}
 	}
 }
 

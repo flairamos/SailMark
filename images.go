@@ -56,66 +56,46 @@ var (
 	htmlBRRe       = regexp.MustCompile(`(?is)<br\s*/?>`)
 )
 
-// extractImages finds both Markdown images and raw HTML <img> tags in a
-// paragraph. It also returns the remaining textual content, so the rendered
-// paragraph does not show image markup as code.
-func extractImages(raw string) ([]docImage, string, bool) {
+// parseParagraph parses a paragraph once and returns the images it holds
+// together with the inline segments of its text. The plain text and the
+// segments always describe the paragraph itself; the text left next to the
+// images is returned separately because it is a different source.
+func parseParagraph(raw string) (images []docImage, textOnly string, center bool, plain string, segs []inlineSeg) {
 	source := []byte(raw)
 	doc := inlineParser.Parser().Parse(mdtext.NewReader(source))
-	var images []docImage
+	var b inlineBuilder
 	var htmlText strings.Builder
+	walkInline(doc, source, &b, &images, &htmlText)
 
-	addHTML := func(s string) {
-		for _, tag := range htmlImgTagRe.FindAllString(s, -1) {
-			if img, ok := parseHTMLImage(tag); ok {
-				images = append(images, img)
-			}
+	// HTML <img> tags are not part of the Markdown AST, so they are looked
+	// up in the raw HTML of the paragraph.
+	for _, tag := range htmlImgTagRe.FindAllString(htmlCommentRe.ReplaceAllString(htmlText.String(), ""), -1) {
+		if img, ok := parseHTMLImage(tag); ok {
+			images = append(images, img)
 		}
 	}
 
-	var walk func(n ast.Node)
-	walk = func(n ast.Node) {
-		switch n := n.(type) {
-		case *ast.Image:
-			images = append(images, docImage{
-				Src: string(n.Destination),
-				Alt: nodeAltText(n, source),
-			})
-		case *ast.RawHTML:
-			if n.Segments != nil {
-				for i := 0; i < n.Segments.Len(); i++ {
-					seg := n.Segments.At(i)
-					htmlText.Write(seg.Value(source))
-				}
-			}
-		case *ast.HTMLBlock:
-			if lines := n.Lines(); lines != nil {
-				for i := 0; i < lines.Len(); i++ {
-					seg := lines.At(i)
-					htmlText.Write(seg.Value(source))
-				}
-			}
-			if n.HasClosure() {
-				htmlText.Write(n.ClosureLine.Value(source))
-			}
-		}
-		for c := n.FirstChild(); c != nil; c = c.NextSibling() {
-			walk(c)
-		}
-	}
-	walk(doc)
-	addHTML(htmlCommentRe.ReplaceAllString(htmlText.String(), ""))
-
+	plain, segs = b.result()
 	if len(images) == 0 {
-		return nil, raw, false
+		return nil, "", false, plain, segs
 	}
-
-	textOnly := htmlCommentRe.ReplaceAllString(raw, "")
+	textOnly = htmlCommentRe.ReplaceAllString(raw, "")
 	textOnly = mdImageStripRe.ReplaceAllString(textOnly, "")
 	textOnly = htmlTagStripRe.ReplaceAllString(textOnly, "")
 	textOnly = html.UnescapeString(textOnly)
 	textOnly = strings.TrimSpace(textOnly)
-	return images, textOnly, centerAlignRe.MatchString(raw)
+	return images, textOnly, centerAlignRe.MatchString(raw), plain, segs
+}
+
+// extractImages finds both Markdown images and raw HTML <img> tags in a
+// paragraph. It also returns the remaining textual content, so the rendered
+// paragraph does not show image markup as code.
+func extractImages(raw string) ([]docImage, string, bool) {
+	images, textOnly, center, _, _ := parseParagraph(raw)
+	if len(images) == 0 {
+		return nil, raw, false
+	}
+	return images, textOnly, center
 }
 
 // stripHTMLToText handles simple raw-HTML blocks such as

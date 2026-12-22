@@ -22,8 +22,6 @@ type textStyle struct {
 	bold   bool
 	italic bool
 	code   bool
-	link   bool
-	strike bool
 	color  color.NRGBA
 }
 
@@ -35,11 +33,12 @@ type renderMatch struct {
 
 type textToken struct {
 	text        string
+	start       int // rune offset of the token in the block's plain text
+	runes       int
 	style       inlineStyle
 	hl          int
 	spaceBefore bool
 	hardBreak   bool
-	start       int
 }
 
 func (a *App) fontFor(style textStyle) font.Font {
@@ -77,83 +76,100 @@ func (a *App) drawLabel(gtx layout.Context, s string, style textStyle, x, y int)
 	return dims
 }
 
-func matchLevel(matches []renderMatch, off int) int {
-	for _, m := range matches {
-		if off >= m.start && off < m.end {
-			if m.current {
-				return 2
-			}
-			return 1
-		}
-	}
-	return 0
-}
-
-func buildTokens(segs []inlineSeg, matches []renderMatch) []textToken {
-	var tokens []textToken
+// buildTokens splits the styled segments of a block into the tokens the
+// layout draws. The tokens are written into a buffer that is reused by the
+// next call, and the text of a token is collected in one builder instead of
+// one string per character.
+func (a *App) buildTokens(plain string, segs []inlineSeg, matches []renderMatch) []textToken {
+	tokens := a.tokScratch[:0]
+	var sb strings.Builder
 	pendingSpace := false
+	curRunes := 0
 	cur := textToken{}
 	flush := func() {
-		if cur.text != "" {
+		if sb.Len() > 0 {
+			cur.text = sb.String()
+			cur.runes = curRunes
 			tokens = append(tokens, cur)
 			cur = textToken{}
+			curRunes = 0
+			sb.Reset()
 		}
 	}
+	// The matches of a block are sorted and do not overlap, so a cursor
+	// finds the match of a character without walking the whole list again.
+	mi := 0
 	for _, seg := range segs {
-		runes := []rune(seg.Text)
-		for i, r := range runes {
-			off := seg.Start + i
-			hl := matchLevel(matches, off)
+		off := seg.Start
+		for _, r := range plain[seg.TextStart:seg.TextEnd] {
+			for mi < len(matches) && matches[mi].end <= off {
+				mi++
+			}
+			hl := 0
+			if mi < len(matches) && matches[mi].start <= off && off < matches[mi].end {
+				hl = 1
+				if matches[mi].current {
+					hl = 2
+				}
+			}
 			if r == '\n' {
 				flush()
 				tokens = append(tokens, textToken{hardBreak: true})
 				pendingSpace = false
+				off++
 				continue
 			}
 			if unicode.IsSpace(r) {
 				flush()
 				pendingSpace = true
+				off++
 				continue
 			}
 			if isCJK(r) {
 				flush()
 				tokens = append(tokens, textToken{
 					text:        string(r),
+					start:       off,
+					runes:       1,
 					style:       seg.Style,
 					hl:          hl,
 					spaceBefore: pendingSpace,
-					start:       off,
 				})
 				pendingSpace = false
+				off++
 				continue
 			}
-			if cur.text != "" && (cur.style != seg.Style || cur.hl != hl) {
+			if sb.Len() > 0 && (cur.style != seg.Style || cur.hl != hl) {
 				flush()
 			}
-			if cur.text == "" {
+			if sb.Len() == 0 {
 				cur.style = seg.Style
 				cur.hl = hl
 				cur.start = off
 				cur.spaceBefore = pendingSpace
 				pendingSpace = false
 			}
-			cur.text += string(r)
+			sb.WriteRune(r)
+			curRunes++
+			off++
 		}
 	}
 	flush()
+	a.tokScratch = tokens
 	return tokens
 }
 
-func (a *App) layoutRich(gtx layout.Context, segs []inlineSeg, base textStyle, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutRich(gtx layout.Context, idx int, plain string, segs []inlineSeg, base textStyle, matches []renderMatch, org image.Point) layout.Dimensions {
 	maxW := gtx.Constraints.Max.X
 	if maxW <= 0 {
 		return layout.Dimensions{}
 	}
-	tokens := buildTokens(segs, matches)
+	tokens := a.buildTokens(plain, segs, matches)
 	if len(tokens) == 0 {
 		lineH := int(float32(gtx.Sp(base.size)) * 1.55)
 		return layout.Dimensions{Size: image.Pt(maxW, lineH)}
 	}
+	selLo, selHi, selOK := a.selectionInBlock(idx)
 
 	lineH := int(float32(gtx.Sp(base.size)) * 1.70)
 	if lineH < gtx.Sp(base.size)+6 {
@@ -187,8 +203,6 @@ func (a *App) layoutRich(gtx layout.Context, segs []inlineSeg, base textStyle, m
 		st.bold = base.bold || tok.style.Bold
 		st.italic = base.italic || tok.style.Italic
 		st.code = tok.style.Code
-		st.link = tok.style.Link
-		st.strike = tok.style.Strike
 		if tok.style.Code {
 			st.color = colCode
 		}
@@ -221,6 +235,31 @@ func (a *App) layoutRich(gtx layout.Context, segs []inlineSeg, base textStyle, m
 			fillRRect(gtx.Ops, image.Rect(x-1, lineTop+1, x+dims.Size.X+1, lineTop+lineH-2), 3, hc)
 		} else if tok.style.Code {
 			fillRRect(gtx.Ops, image.Rect(x-1, lineTop+2, x+dims.Size.X+2, lineTop+lineH-2), 3, colCodeBg)
+		}
+		if idx >= 0 && tok.runes > 0 {
+			a.selSpans = append(a.selSpans, selSpan{
+				block: idx,
+				start: tok.start,
+				end:   tok.start + tok.runes,
+				rect:  image.Rect(org.X+x, org.Y+lineTop, org.X+x+dims.Size.X, org.Y+lineTop+lineH),
+			})
+		}
+		if selOK && tok.runes > 0 {
+			lo := tok.start
+			if selLo > lo {
+				lo = selLo
+			}
+			hi := tok.start + tok.runes
+			if selHi < hi {
+				hi = selHi
+			}
+			if lo < hi {
+				x0 := x + dims.Size.X*(lo-tok.start)/tok.runes
+				x1 := x + dims.Size.X*(hi-tok.start)/tok.runes
+				if x1 > x0 {
+					fillRect(gtx.Ops, image.Rect(x0, lineTop+1, x1, lineTop+lineH-1), colSelection)
+				}
+			}
 		}
 		off := op.Offset(image.Pt(x, yTop)).Push(gtx.Ops)
 		if st.italic && !st.code {
@@ -258,7 +297,7 @@ func (a *App) layoutRich(gtx layout.Context, segs []inlineSeg, base textStyle, m
 	return layout.Dimensions{Size: image.Pt(maxX, lineTop)}
 }
 
-func (a *App) layoutBlock(gtx layout.Context, idx int, width int) layout.Dimensions {
+func (a *App) layoutBlock(gtx layout.Context, idx int, width int, org image.Point) layout.Dimensions {
 	b := a.doc.Blocks[idx]
 	if b.Display == nil {
 		b.Display = buildDisplay(b)
@@ -266,23 +305,23 @@ func (a *App) layoutBlock(gtx layout.Context, idx int, width int) layout.Dimensi
 	matches := a.blockMatches(idx)
 	switch b.Kind {
 	case kindHeading:
-		return a.layoutHeading(gtx, b, width, matches)
+		return a.layoutHeading(gtx, b, idx, width, matches, org)
 	case kindCode:
-		return a.layoutCode(gtx, b, width, matches)
+		return a.layoutCode(gtx, b, idx, width, matches, org)
 	case kindQuote:
-		return a.layoutQuote(gtx, b, width, matches)
+		return a.layoutQuote(gtx, b, idx, width, matches, org)
 	case kindList:
-		return a.layoutList(gtx, b, width, matches)
+		return a.layoutList(gtx, b, idx, width, matches, org)
 	case kindTable:
-		return a.layoutTable(gtx, b, width, matches)
+		return a.layoutTable(gtx, b, idx, width, matches, org)
 	case kindRule:
 		return a.layoutRule(gtx, width)
 	default:
-		return a.layoutParagraph(gtx, b, width, matches)
+		return a.layoutParagraph(gtx, b, idx, width, matches, org)
 	}
 }
 
-func (a *App) layoutParagraph(gtx layout.Context, b *Block, width int, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutParagraph(gtx layout.Context, b *Block, idx int, width int, matches []renderMatch, org image.Point) layout.Dimensions {
 	top := gtx.Dp(5)
 	bottom := gtx.Dp(5)
 	gap := gtx.Dp(8)
@@ -299,7 +338,7 @@ func (a *App) layoutParagraph(gtx layout.Context, b *Block, width int, matches [
 			if a.doc != nil && len(a.doc.Blocks) == 1 {
 				st.color = colTextFaint
 				y := top + gtx.Sp(unit.Sp(16))/2
-				a.drawLabel(gtx, "点击此处开始编写…", st, 2, y)
+				a.drawLabel(gtx, "双击此处开始编写…", st, 2, y)
 			}
 			return layout.Dimensions{Size: image.Pt(width, h)}
 		}
@@ -308,7 +347,7 @@ func (a *App) layoutParagraph(gtx layout.Context, b *Block, width int, matches [
 		c.Constraints.Min = image.Pt(width, 0)
 		c.Constraints.Max = image.Pt(width, 1<<20)
 		off := op.Offset(image.Pt(0, top)).Push(gtx.Ops)
-		dims := a.layoutRich(c, b.Display.Segs, textStyle{size: unit.Sp(16), color: colTextFaint}, nil)
+		dims := a.layoutRich(c, idx, b.Display.Plain, b.Display.Segs, textStyle{size: unit.Sp(16), color: colTextFaint}, nil, org.Add(image.Pt(0, top)))
 		off.Pop()
 		return layout.Dimensions{Size: image.Pt(width, top+bottom+dims.Size.Y)}
 	}
@@ -319,7 +358,7 @@ func (a *App) layoutParagraph(gtx layout.Context, b *Block, width int, matches [
 	y := top
 	if hasText {
 		off := op.Offset(image.Pt(0, y)).Push(gtx.Ops)
-		dims := a.layoutRich(c, b.Display.Segs, st, matches)
+		dims := a.layoutRich(c, idx, b.Display.Plain, b.Display.Segs, st, matches, org.Add(image.Pt(0, top)))
 		off.Pop()
 		y += dims.Size.Y
 	}
@@ -352,7 +391,7 @@ func headingSize(level int) unit.Sp {
 	}
 }
 
-func (a *App) layoutHeading(gtx layout.Context, b *Block, width int, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutHeading(gtx layout.Context, b *Block, idx int, width int, matches []renderMatch, org image.Point) layout.Dimensions {
 	level := b.Level
 	if level < 1 || level > 6 {
 		level = 1
@@ -367,7 +406,7 @@ func (a *App) layoutHeading(gtx layout.Context, b *Block, width int, matches []r
 	c.Constraints.Min = image.Pt(width, 0)
 	c.Constraints.Max = image.Pt(width, 1<<20)
 	off := op.Offset(image.Pt(0, top)).Push(gtx.Ops)
-	dims := a.layoutRich(c, b.Display.Segs, st, matches)
+	dims := a.layoutRich(c, idx, b.Display.Plain, b.Display.Segs, st, matches, org.Add(image.Pt(0, top)))
 	off.Pop()
 	h := top + bottom + dims.Size.Y
 	if level <= 2 {
@@ -378,23 +417,40 @@ func (a *App) layoutHeading(gtx layout.Context, b *Block, width int, matches []r
 	return layout.Dimensions{Size: image.Pt(width, h)}
 }
 
-func (a *App) layoutCode(gtx layout.Context, b *Block, width int, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutCode(gtx layout.Context, b *Block, idx int, width int, matches []renderMatch, org image.Point) layout.Dimensions {
 	top := gtx.Dp(unit.Dp(8))
 	bottom := gtx.Dp(unit.Dp(8))
 	pad := gtx.Dp(unit.Dp(14))
 	radius := gtx.Dp(unit.Dp(8))
 	code := b.Display.Code
-	lines := strings.Split(code, "\n")
-	if code == "" {
+	if code == nil {
+		return layout.Dimensions{Size: image.Pt(width, top+bottom)}
+	}
+	body := code.Code
+	lang := strings.TrimSpace(code.CodeLang)
+	if code.Mermaid != nil {
+		return a.layoutMermaid(gtx, code.Mermaid, width)
+	}
+	if strings.TrimSpace(body) == "" && lang == "" {
+		// A fence with no content and no language is a leftover: draw a small
+		// hint instead of a large empty frame, and keep it clickable so it can
+		// be edited or deleted.
+		st := textStyle{size: unit.Sp(12.5), color: colTextFaint}
+		dims := a.drawLabel(gtx, "空代码块（双击编辑或删除）", st, 0, top)
+		return layout.Dimensions{Size: image.Pt(width, top+bottom+dims.Size.Y)}
+	}
+	lines := strings.Split(body, "\n")
+	if body == "" {
 		lines = []string{""}
 	}
 	codeStyle := textStyle{size: unit.Sp(13.5), code: true, color: colText}
 	langStyle := textStyle{size: unit.Sp(11.5), code: true, color: colTextFaint}
 	lineH := gtx.Sp(unit.Sp(21))
+	selLo, selHi, selOK := a.selectionInBlock(idx)
+	titleOrg := org.Add(image.Pt(0, top))
 
 	m := op.Record(gtx.Ops)
 	y := pad
-	lang := strings.TrimSpace(b.Display.CodeLang)
 	if lang != "" {
 		a.drawLabel(gtx, strings.ToUpper(lang), langStyle, pad, y)
 		y += gtx.Sp(unit.Sp(19))
@@ -424,11 +480,40 @@ func (a *App) layoutCode(gtx layout.Context, b *Block, width int, matches []rend
 		c.Constraints.Min = image.Point{}
 		c.Constraints.Max = image.Pt(width-pad*2, 1<<20)
 		off := op.Offset(image.Pt(pad, y)).Push(gtx.Ops)
+		lm := op.Record(gtx.Ops)
 		dims := widget.Label{WrapPolicy: text.WrapGraphemes, LineHeight: unit.Sp(21)}.Layout(
 			c, a.fonts.shaper, a.fonts.mono, codeStyle.size, line,
 			colorMaterial(gtx.Ops, codeStyle.color),
 		)
+		lineCall := lm.Stop()
+		if selOK && lineEnd > lineStart && dims.Size.X > 0 {
+			lo := lineStart
+			if selLo > lo {
+				lo = selLo
+			}
+			hi := lineEnd
+			if selHi < hi {
+				hi = selHi
+			}
+			if lo < hi {
+				n := lineEnd - lineStart
+				x0 := pad + dims.Size.X*(lo-lineStart)/n
+				x1 := pad + dims.Size.X*(hi-lineStart)/n
+				if x1 > x0 {
+					fillRect(gtx.Ops, image.Rect(x0, y, x1, y+lineH), colSelection)
+				}
+			}
+		}
+		lineCall.Add(gtx.Ops)
 		off.Pop()
+		if idx >= 0 && lineEnd > lineStart && dims.Size.X > 0 {
+			a.selSpans = append(a.selSpans, selSpan{
+				block: idx,
+				start: lineStart,
+				end:   lineEnd,
+				rect:  image.Rect(titleOrg.X+pad, titleOrg.Y+y, titleOrg.X+pad+dims.Size.X, titleOrg.Y+y+lineH),
+			})
+		}
 		if dims.Size.Y > lineH {
 			y += dims.Size.Y
 		} else {
@@ -451,7 +536,7 @@ func (a *App) layoutCode(gtx layout.Context, b *Block, width int, matches []rend
 	return layout.Dimensions{Size: image.Pt(width, top+bottom+blockH)}
 }
 
-func (a *App) layoutQuote(gtx layout.Context, b *Block, width int, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutQuote(gtx layout.Context, b *Block, idx int, width int, matches []renderMatch, org image.Point) layout.Dimensions {
 	top := gtx.Dp(unit.Dp(5))
 	bottom := gtx.Dp(unit.Dp(5))
 	barW := gtx.Dp(unit.Dp(4))
@@ -462,7 +547,7 @@ func (a *App) layoutQuote(gtx layout.Context, b *Block, width int, matches []ren
 	c.Constraints.Min = image.Pt(width-barW-gap, 0)
 	c.Constraints.Max = image.Pt(width-barW-gap, 1<<20)
 	off := op.Offset(image.Pt(barW+gap, top)).Push(gtx.Ops)
-	dims := a.layoutRich(c, b.Display.Segs, st, matches)
+	dims := a.layoutRich(c, idx, b.Display.Plain, b.Display.Segs, st, matches, org.Add(image.Pt(barW+gap, top)))
 	off.Pop()
 	call := m.Stop()
 	h := dims.Size.Y + top + bottom
@@ -472,7 +557,7 @@ func (a *App) layoutQuote(gtx layout.Context, b *Block, width int, matches []ren
 	return layout.Dimensions{Size: image.Pt(width, h)}
 }
 
-func (a *App) layoutList(gtx layout.Context, b *Block, width int, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutList(gtx layout.Context, b *Block, idx int, width int, matches []renderMatch, org image.Point) layout.Dimensions {
 	top := gtx.Dp(unit.Dp(4))
 	bottom := gtx.Dp(unit.Dp(4))
 	ld := b.Display.List
@@ -498,7 +583,7 @@ func (a *App) layoutList(gtx layout.Context, b *Block, width int, matches []rend
 	c.Constraints.Min = image.Pt(width-contentX, 0)
 	c.Constraints.Max = image.Pt(width-contentX, 1<<20)
 	off := op.Offset(image.Pt(contentX, top)).Push(gtx.Ops)
-	dims := a.layoutRich(c, b.Display.Segs, st, matches)
+	dims := a.layoutRich(c, idx, b.Display.Plain, b.Display.Segs, st, matches, org.Add(image.Pt(contentX, top)))
 	off.Pop()
 	contentCall := m.Stop()
 	contentH := dims.Size.Y
@@ -552,7 +637,7 @@ func (a *App) layoutList(gtx layout.Context, b *Block, width int, matches []rend
 	return layout.Dimensions{Size: image.Pt(width, h)}
 }
 
-func (a *App) layoutTable(gtx layout.Context, b *Block, width int, matches []renderMatch) layout.Dimensions {
+func (a *App) layoutTable(gtx layout.Context, b *Block, idx int, width int, matches []renderMatch, org image.Point) layout.Dimensions {
 	top := gtx.Dp(unit.Dp(8))
 	bottom := gtx.Dp(unit.Dp(8))
 	td := b.Display.Table
@@ -594,7 +679,7 @@ func (a *App) layoutTable(gtx layout.Context, b *Block, width int, matches []ren
 			c.Constraints.Min = image.Pt(colW-pad*2, 0)
 			c.Constraints.Max = image.Pt(colW-pad*2, 1<<20)
 			o := op.Offset(image.Pt(pad, pad)).Push(gtx.Ops)
-			dims := a.layoutRich(c, cell.Segs, st, matches)
+			dims := a.layoutRich(c, idx, cell.Plain, cell.Segs, st, matches, org.Add(image.Pt(ci*colW+pad, y+pad)))
 			o.Pop()
 			call := m.Stop()
 			calls[ci] = call

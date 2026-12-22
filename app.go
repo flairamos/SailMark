@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"image"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/gesture"
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -40,6 +43,24 @@ type dialogResult struct {
 	err  error
 }
 
+// selPos is a text position in the rendered document: a block index and a
+// rune offset into that block's plain text.
+type selPos struct {
+	block int
+	off   int
+	valid bool
+}
+
+// selSpan is the viewport-space rectangle of a run of text drawn by the
+// current frame. Spans are collected during layout and are used both to
+// hit-test the pointer and to paint the selection highlight.
+type selSpan struct {
+	block int
+	start int
+	end   int
+	rect  image.Rectangle
+}
+
 type App struct {
 	w      *app.Window
 	fonts  *fontSet
@@ -62,13 +83,20 @@ type App struct {
 	editRect         image.Rectangle
 	editFocusPending bool
 
-	findOpen      bool
-	findEd        widget.Editor
-	findPrev      widget.Clickable
-	findNextBtn   widget.Clickable
-	findClose     widget.Clickable
-	findQuery     string
-	findMatches   []findMatch
+	findOpen    bool
+	findEd      widget.Editor
+	findPrev    widget.Clickable
+	findNextBtn widget.Clickable
+	findClose   widget.Clickable
+	findQuery   string
+	findMatches []findMatch
+	// findBlockStart maps a block index to the position of its first match
+	// inside findMatches. Without it every visible block has to walk all
+	// matches of the file to find the ones it owns.
+	findBlockStart []int
+	// findScratch holds the lower-cased text of the block being searched, so
+	// a keystroke does not allocate a rune slice per block.
+	findScratch   []rune
 	findCur       int
 	findFocusWait bool
 
@@ -84,13 +112,23 @@ type App struct {
 	tocPicked  int
 	tocJump    int
 
-	viewportClick  gesture.Click
+	viewportDrag   gesture.Drag
 	viewportScroll gesture.Scroll
 	globalClick    gesture.Click
+	lastPressAt    time.Time
+	lastPressPos   image.Point
 	scroll         int
 	contentH       int
 	blockRects     []image.Rectangle
 	viewportRect   image.Rectangle
+
+	// Text selection over the rendered document.
+	selAnchor   selPos
+	selFocus    selPos
+	selActive   bool
+	selDragging bool
+	selPress    image.Point
+	selSpans    []selSpan
 
 	pendingScrollBlock int
 
@@ -105,7 +143,6 @@ type App struct {
 
 	status         string
 	statusColorKey int
-	lastStatus     time.Time
 
 	// Heights are cached per block so off-screen blocks can be positioned
 	// without laying them out. A zero entry means "not measured yet" and is
@@ -123,6 +160,10 @@ type App struct {
 
 	wordCount      int
 	wordCountValid bool
+
+	// tokScratch is reused by the inline text layout, so a frame does not
+	// allocate a fresh token slice for every visible block.
+	tokScratch []textToken
 }
 
 func main() {
@@ -270,15 +311,22 @@ func (a *App) handleGlobalClick(gtx layout.Context) {
 		if !ok {
 			break
 		}
-		if modalOpen || ev.Kind != gesture.KindPress || a.editIdx < 0 {
+		if modalOpen || ev.Kind != gesture.KindPress {
 			continue
 		}
 		// Clicks inside the document viewport are handled by the viewport's
 		// own gesture (which knows how to switch blocks). Everywhere else,
 		// such as the menu or find bar, ends the current edit.
 		if !ev.Position.In(a.viewportRect) {
-			a.commitEdit()
-			gtx.Execute(op.InvalidateCmd{})
+			a.lastPressAt = time.Time{}
+			if a.selActive || a.selDragging {
+				a.clearSelection()
+				gtx.Execute(op.InvalidateCmd{})
+			}
+			if a.editIdx >= 0 {
+				a.commitEdit()
+				gtx.Execute(op.InvalidateCmd{})
+			}
 		}
 	}
 }
@@ -318,6 +366,7 @@ func (a *App) handleShortcuts(gtx layout.Context) {
 		key.Filter{Name: "F", Required: key.ModShortcut},
 		key.Filter{Name: "G", Required: key.ModShortcut},
 		key.Filter{Name: "T", Required: key.ModShortcut},
+		key.Filter{Name: "C", Required: key.ModShortcut},
 		key.Filter{Name: key.NameF3},
 		key.Filter{Name: key.NameEscape},
 		key.Filter{Name: key.NameReturn, Required: key.ModCtrl},
@@ -352,11 +401,19 @@ func (a *App) handleShortcuts(gtx layout.Context) {
 			a.toggleTOC()
 		case key.NameF3:
 			a.findNext(1)
+		case "C":
+			// The block editor handles its own copy while editing.
+			if a.editIdx < 0 {
+				a.copySelection(gtx)
+			}
 		case key.NameEscape:
 			if a.findOpen {
 				a.closeFind()
 			} else if a.editIdx >= 0 {
 				a.commitEdit()
+			} else if a.selActive {
+				a.clearSelection()
+				a.invalidate()
 			} else if a.tocOpen {
 				a.tocOpen = false
 				a.invalidate()
@@ -372,7 +429,6 @@ func (a *App) handleShortcuts(gtx layout.Context) {
 func (a *App) setStatus(msg string, c int) {
 	a.status = msg
 	a.statusColorKey = c
-	a.lastStatus = time.Now()
 }
 
 func (a *App) currentFileName() string {
@@ -396,17 +452,27 @@ func (a *App) updateTitle() {
 	a.w.Option(app.Title(title))
 }
 
+// readSource reads a file and drops a byte order mark. The raw bytes are
+// released before the document is parsed, so only one copy of the source is
+// alive while the document is built.
+func readSource(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(string(data), "\ufeff"), nil
+}
+
 func (a *App) openPath(path string) error {
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
-	data, err := os.ReadFile(path)
+	text, err := readSource(path)
 	if err != nil {
 		return err
 	}
-	text := strings.TrimPrefix(string(data), "\ufeff")
 	a.doc = parseDocument(text)
-	debug.SetMemoryLimit(memoryLimitFor(len(data)))
+	debug.SetMemoryLimit(memoryLimitFor(len(text)))
 	a.resetLayoutCache()
 	a.invalidateWordCount()
 	a.path = path
@@ -415,11 +481,13 @@ func (a *App) openPath(path string) error {
 	a.editIdx = -1
 	a.editRect = image.Rectangle{}
 	a.editFocusPending = false
+	a.clearSelection()
 	a.scroll = 0
 	a.contentH = 0
 	a.pendingScrollBlock = -1
 	a.findOpen = false
 	a.findMatches = nil
+	a.findBlockStart = a.findBlockStart[:0]
 	a.findQuery = ""
 	a.findEd.SetText("")
 	a.findCur = -1
@@ -564,10 +632,12 @@ func (a *App) closeDoc() {
 	a.editIdx = -1
 	a.editRect = image.Rectangle{}
 	a.editFocusPending = false
+	a.clearSelection()
 	a.scroll = 0
 	a.contentH = 0
 	a.findOpen = false
 	a.findMatches = nil
+	a.findBlockStart = a.findBlockStart[:0]
 	a.findQuery = ""
 	a.findEd.SetText("")
 	a.findCur = -1
@@ -663,12 +733,37 @@ func (a *App) beginEditAt(idx, relX, relY, width, height int) {
 	b := a.doc.Blocks[idx]
 	a.editIdx = idx
 	a.editRect = image.Rectangle{}
+	a.clearSelection()
 	a.blockEditor.SetText(b.Raw)
 	caret := caretForClick(b.Raw, relX, relY, width, height)
 	a.blockEditor.SetCaret(caret, caret)
 	a.editFocusPending = true
-	a.setStatus("正在编辑，点击空白处完成", 0)
+	a.setStatus("正在编辑，点击空白处或按 Esc 完成", 0)
 	a.invalidate()
+}
+
+// doubleClickInterval is how quickly two presses on the same spot must follow
+// each other to count as a double click. Gio's gesture.Click uses a shorter
+// window (200ms) than most system settings and does not check the position,
+// so viewport clicks track their own press timing instead.
+const doubleClickInterval = 400 * time.Millisecond
+
+// registerPress records a press and reports whether it completes a double
+// click. A single click on a rendered block only settles the current edit;
+// editing starts on the second click so the rendered content stays in place.
+func (a *App) registerPress(gtx layout.Context, p image.Point) bool {
+	slop := gtx.Dp(unit.Dp(6))
+	dx := p.X - a.lastPressPos.X
+	dy := p.Y - a.lastPressPos.Y
+	if !a.lastPressAt.IsZero() && gtx.Now.Sub(a.lastPressAt) >= 0 &&
+		gtx.Now.Sub(a.lastPressAt) <= doubleClickInterval &&
+		dx >= -slop && dx <= slop && dy >= -slop && dy <= slop {
+		a.lastPressAt = time.Time{}
+		return true
+	}
+	a.lastPressAt = gtx.Now
+	a.lastPressPos = p
+	return false
 }
 
 func caretForClick(raw string, relX, relY, width, height int) int {
@@ -705,9 +800,14 @@ func (a *App) commitEdit() int {
 	delta := 0
 	if raw != b.Raw {
 		a.dirty = true
-		if strings.TrimSpace(raw) == "" && len(a.doc.Blocks) > 1 {
-			// Emptying a block deletes it, so no "click here to write"
-			// placeholder is left behind in the rendered document.
+		// The rendered text changed, so any offsets into it are stale.
+		a.clearSelection()
+		// Emptying a block deletes it, so neither a "click here to write"
+		// placeholder nor an empty code frame is left behind. A code block is
+		// only dropped when it already was one, so typing an empty fence into
+		// a paragraph keeps it as an editable placeholder.
+		drop := strings.TrimSpace(raw) == "" || (b.Kind == kindCode && isEmptyCodeBlock(raw))
+		if drop && len(a.doc.Blocks) > 1 {
 			a.doc.removeBlock(idx)
 			delta = -1
 		} else {
@@ -799,24 +899,38 @@ func (a *App) updateFind(q string) {
 	a.findCur = -1
 	a.tocPicked = -1
 	if q == "" || a.doc == nil {
+		a.findBlockStart = a.findBlockStart[:0]
 		a.pendingScrollBlock = -1
 		a.invalidate()
 		return
 	}
 	qr := []rune(strings.ToLower(q))
 	if len(qr) == 0 {
+		a.findBlockStart = a.findBlockStart[:0]
 		a.pendingScrollBlock = -1
 		a.invalidate()
 		return
 	}
+	// The place of the first match of every block is kept, so a block that
+	// is drawn only has to look at its own matches instead of walking all
+	// of them.
+	blocks := len(a.doc.Blocks)
+	if cap(a.findBlockStart) < blocks+1 {
+		a.findBlockStart = make([]int, blocks+1)
+	}
+	a.findBlockStart = a.findBlockStart[:blocks+1]
+	// The lower cased text of the block is searched in a buffer that is
+	// reused for every block, so a keystroke does not allocate a rune
+	// slice per block.
+	lower := a.findScratch[:0]
 	for bi, b := range a.doc.Blocks {
 		if b.Display == nil {
 			b.Display = buildDisplay(b)
 		}
-		plain := []rune(b.Display.Plain)
-		lower := make([]rune, len(plain))
-		for i, r := range plain {
-			lower[i] = unicode.ToLower(r)
+		a.findBlockStart[bi] = len(a.findMatches)
+		lower = lower[:0]
+		for _, r := range b.Display.Plain {
+			lower = append(lower, unicode.ToLower(r))
 		}
 		for i := 0; i+len(qr) <= len(lower); {
 			match := true
@@ -834,6 +948,8 @@ func (a *App) updateFind(q string) {
 			}
 		}
 	}
+	a.findBlockStart[blocks] = len(a.findMatches)
+	a.findScratch = lower
 	if len(a.findMatches) > 0 {
 		a.findCur = 0
 		a.pendingScrollBlock = a.findMatches[0].Block
@@ -870,70 +986,310 @@ func (a *App) findNext(dir int) {
 }
 
 func (a *App) blockMatches(idx int) []renderMatch {
-	if !a.findOpen || len(a.findMatches) == 0 {
+	if !a.findOpen || len(a.findMatches) == 0 || idx < 0 || idx+1 >= len(a.findBlockStart) {
 		return nil
 	}
-	var out []renderMatch
-	for i, m := range a.findMatches {
-		if m.Block == idx {
-			out = append(out, renderMatch{start: m.Start, end: m.End, current: i == a.findCur})
-		}
+	first, last := a.findBlockStart[idx], a.findBlockStart[idx+1]
+	if first == last {
+		return nil
+	}
+	out := make([]renderMatch, 0, last-first)
+	for i := first; i < last; i++ {
+		m := a.findMatches[i]
+		out = append(out, renderMatch{start: m.Start, end: m.End, current: i == a.findCur})
 	}
 	return out
 }
 
-func (a *App) handleViewportClick(gtx layout.Context) {
+func (a *App) handleViewportPointer(gtx layout.Context) {
 	if a.dialogBusy {
 		for {
-			if _, ok := a.viewportClick.Update(gtx.Source); !ok {
+			if _, ok := a.viewportDrag.Update(gtx.Metric, gtx.Source, gesture.Both); !ok {
 				break
 			}
 		}
+		a.selDragging = false
 		return
 	}
 	for {
-		ev, ok := a.viewportClick.Update(gtx.Source)
+		ev, ok := a.viewportDrag.Update(gtx.Metric, gtx.Source, gesture.Both)
 		if !ok {
 			break
 		}
-		if ev.Kind != gesture.KindPress || a.modal != nil {
+		if a.modal != nil {
+			a.clearSelection()
 			continue
 		}
-		// Clicking in the document resumes scroll-based outline highlighting.
-		a.tocPicked = -1
-		p := ev.Position
-		if a.editIdx >= 0 && p.In(a.editRect) {
-			continue
-		}
-		idx := -1
-		for i, r := range a.blockRects {
-			if p.In(r) {
-				idx = i
-				break
-			}
-		}
-		wasEditing := a.editIdx >= 0
-		oldEdit := a.editIdx
-		var targetRect image.Rectangle
-		if idx >= 0 && idx < len(a.blockRects) {
-			targetRect = a.blockRects[idx]
-		}
-		delta := 0
-		if wasEditing {
-			delta = a.commitEdit()
-		}
-		if idx >= 0 {
-			if wasEditing && idx > oldEdit {
-				idx += delta
-			}
-			if idx < len(a.doc.Blocks) {
-				a.beginEditAt(idx, p.X-targetRect.Min.X, p.Y-targetRect.Min.Y, targetRect.Dx(), targetRect.Dy())
-			}
-		}
-		if wasEditing || idx >= 0 {
-			gtx.Execute(op.InvalidateCmd{})
+		p := image.Pt(int(math.Round(float64(ev.Position.X))), int(math.Round(float64(ev.Position.Y))))
+		switch ev.Kind {
+		case pointer.Press:
+			a.handleViewportPress(gtx, p)
+		case pointer.Drag:
+			a.handleViewportDrag(gtx, p)
+		case pointer.Release:
+			a.handleViewportRelease(gtx, p, false)
+		case pointer.Cancel:
+			a.handleViewportRelease(gtx, p, true)
 		}
 	}
+}
+
+func (a *App) handleViewportPress(gtx layout.Context, p image.Point) {
+	// Clicking in the document resumes scroll-based outline highlighting.
+	a.tocPicked = -1
+	if a.editIdx >= 0 && p.In(a.editRect) {
+		// The editor owns clicks inside the edit card.
+		return
+	}
+	doubleClick := a.registerPress(gtx, p)
+	idx := -1
+	for i, r := range a.blockRects {
+		if p.In(r) {
+			idx = i
+			break
+		}
+	}
+	wasEditing := a.editIdx >= 0
+	oldEdit := a.editIdx
+	var targetRect image.Rectangle
+	if idx >= 0 && idx < len(a.blockRects) {
+		targetRect = a.blockRects[idx]
+	}
+	delta := 0
+	if wasEditing {
+		delta = a.commitEdit()
+	}
+	hadSelection := a.selActive || a.selDragging
+	a.clearSelection()
+	// A single click ends the current edit or drops the selection. A double
+	// click on a block opens it for editing instead.
+	if doubleClick && idx >= 0 && a.doc != nil {
+		if wasEditing && idx > oldEdit {
+			idx += delta
+		}
+		if idx < len(a.doc.Blocks) {
+			a.beginEditAt(idx, p.X-targetRect.Min.X, p.Y-targetRect.Min.Y, targetRect.Dx(), targetRect.Dy())
+			gtx.Execute(op.InvalidateCmd{})
+			return
+		}
+	}
+	// Remember where the press landed; dragging turns it into a selection.
+	if pos, ok := a.hitTextPos(p); ok {
+		if delta != 0 && pos.block > oldEdit {
+			pos.block += delta
+		}
+		a.selAnchor = pos
+		a.selFocus = pos
+		a.selDragging = true
+		a.selPress = p
+	}
+	if wasEditing || hadSelection {
+		gtx.Execute(op.InvalidateCmd{})
+	}
+}
+
+func (a *App) handleViewportDrag(gtx layout.Context, p image.Point) {
+	if !a.selDragging || !a.selAnchor.valid {
+		return
+	}
+	if !a.selActive {
+		dx := p.X - a.selPress.X
+		dy := p.Y - a.selPress.Y
+		slop := gtx.Dp(unit.Dp(3))
+		if dx*dx+dy*dy < slop*slop {
+			return
+		}
+		a.selActive = true
+	}
+	pos, ok := a.hitTextPos(p)
+	if !ok || pos == a.selFocus {
+		return
+	}
+	a.selFocus = pos
+	gtx.Execute(op.InvalidateCmd{})
+}
+
+func (a *App) handleViewportRelease(gtx layout.Context, p image.Point, cancel bool) {
+	if !a.selDragging {
+		return
+	}
+	a.selDragging = false
+	if cancel {
+		a.selActive = false
+		gtx.Execute(op.InvalidateCmd{})
+		return
+	}
+	if a.selActive {
+		if pos, ok := a.hitTextPos(p); ok {
+			a.selFocus = pos
+		}
+		if _, _, ok := a.selectionRange(); !ok {
+			a.selActive = false
+		}
+	}
+	gtx.Execute(op.InvalidateCmd{})
+}
+
+// clearSelection drops the selection state and any in-progress drag.
+func (a *App) clearSelection() {
+	a.selActive = false
+	a.selDragging = false
+	a.selAnchor = selPos{}
+	a.selFocus = selPos{}
+}
+
+// selectionRange returns the normalized selection in document order.
+func (a *App) selectionRange() (selPos, selPos, bool) {
+	if !a.selActive || !a.selAnchor.valid || !a.selFocus.valid || a.doc == nil {
+		return selPos{}, selPos{}, false
+	}
+	lo, hi := a.selAnchor, a.selFocus
+	if lo.block > hi.block || (lo.block == hi.block && lo.off > hi.off) {
+		lo, hi = hi, lo
+	}
+	if lo.block == hi.block && lo.off == hi.off {
+		return selPos{}, selPos{}, false
+	}
+	return lo, hi, true
+}
+
+// selectionInBlock clips the selection to the rune range of one block. The
+// upper bound is left large for blocks strictly between the two endpoints so
+// every token of those blocks is highlighted.
+func (a *App) selectionInBlock(idx int) (int, int, bool) {
+	lo, hi, ok := a.selectionRange()
+	if !ok || idx < lo.block || idx > hi.block {
+		return 0, 0, false
+	}
+	start := 0
+	if idx == lo.block {
+		start = lo.off
+		if start < 0 {
+			start = 0
+		}
+	}
+	end := 1 << 30
+	if idx == hi.block {
+		end = hi.off
+	}
+	if start >= end {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+// hitTextPos finds the text position closest to a viewport-space point.
+// Vertical distance dominates so the pointer stays on its line while moving
+// horizontally.
+func (a *App) hitTextPos(p image.Point) (selPos, bool) {
+	best := -1
+	bestDy, bestDx := 0, 0
+	// Only text inside the visible viewport can be selected; this keeps the
+	// overscan blocks that are laid out off-screen from catching the pointer.
+	viewH := a.viewportRect.Dy()
+	if viewH <= 0 {
+		viewH = 1 << 30
+	}
+	for i := range a.selSpans {
+		s := &a.selSpans[i]
+		if s.rect.Max.Y <= 0 || s.rect.Min.Y >= viewH {
+			continue
+		}
+		dy := 0
+		if p.Y < s.rect.Min.Y {
+			dy = s.rect.Min.Y - p.Y
+		} else if p.Y >= s.rect.Max.Y {
+			dy = p.Y - s.rect.Max.Y + 1
+		}
+		dx := 0
+		if p.X < s.rect.Min.X {
+			dx = s.rect.Min.X - p.X
+		} else if p.X > s.rect.Max.X {
+			dx = p.X - s.rect.Max.X
+		}
+		if best < 0 || dy < bestDy || (dy == bestDy && dx < bestDx) {
+			best, bestDy, bestDx = i, dy, dx
+		}
+	}
+	if best < 0 {
+		return selPos{}, false
+	}
+	s := a.selSpans[best]
+	n := s.end - s.start
+	off := s.start
+	if n > 0 && s.rect.Dx() > 0 {
+		switch {
+		case p.X <= s.rect.Min.X:
+			off = s.start
+		case p.X >= s.rect.Max.X:
+			off = s.end
+		default:
+			k := int(math.Round(float64(p.X-s.rect.Min.X) / float64(s.rect.Dx()) * float64(n)))
+			off = s.start + clamp(k, 0, n)
+		}
+	}
+	return selPos{block: s.block, off: off, valid: true}, true
+}
+
+// blockSelText returns the plain text the selection offsets of a block refer
+// to.
+func (a *App) blockSelText(idx int) string {
+	if a.doc == nil || idx < 0 || idx >= len(a.doc.Blocks) {
+		return ""
+	}
+	b := a.doc.Blocks[idx]
+	if b.Display == nil {
+		return ""
+	}
+	return b.Display.Plain
+}
+
+// selectedText returns the plain text covered by the selection. Blocks are
+// joined by newlines.
+func (a *App) selectedText() string {
+	lo, hi, ok := a.selectionRange()
+	if !ok || a.doc == nil {
+		return ""
+	}
+	var sb strings.Builder
+	first := true
+	for i := lo.block; i <= hi.block && i < len(a.doc.Blocks); i++ {
+		if i < 0 {
+			continue
+		}
+		runes := []rune(a.blockSelText(i))
+		start, end := 0, len(runes)
+		if i == lo.block {
+			start = clamp(lo.off, 0, len(runes))
+		}
+		if i == hi.block {
+			end = clamp(hi.off, 0, len(runes))
+		}
+		if start >= end {
+			continue
+		}
+		if !first {
+			sb.WriteByte('\n')
+		}
+		first = false
+		sb.WriteString(string(runes[start:end]))
+	}
+	return sb.String()
+}
+
+// copySelection writes the selected plain text to the clipboard.
+func (a *App) copySelection(gtx layout.Context) bool {
+	text := a.selectedText()
+	if text == "" {
+		return false
+	}
+	gtx.Execute(clipboard.WriteCmd{
+		Type: "application/text",
+		Data: io.NopCloser(strings.NewReader(text)),
+	})
+	a.setStatus(fmt.Sprintf("已复制 %d 个字符", runeCount(text)), 2)
+	gtx.Execute(op.InvalidateCmd{})
+	return true
 }
 
 func (a *App) processFindEditor(gtx layout.Context) {

@@ -28,7 +28,6 @@ type Block struct {
 	Raw     string
 	Kind    blockKind
 	Level   int
-	Lang    string
 	Display *blockDisplay
 }
 
@@ -47,14 +46,18 @@ type inlineStyle struct {
 	Italic bool
 	Code   bool
 	Link   bool
-	Image  bool
 	Strike bool
 }
 
 type inlineSeg struct {
-	Text  string
-	Start int // rune offset in the block's Plain string
-	Style inlineStyle
+	// The text of a segment is a slice of the plain text of its block, so
+	// a block stores its content only once. TextStart and TextEnd are byte
+	// offsets into that text, Start is the rune offset the search and the
+	// layout work with.
+	TextStart int32
+	TextEnd   int32
+	Start     int
+	Style     inlineStyle
 }
 
 type listDisplay struct {
@@ -73,19 +76,24 @@ type tableCell struct {
 type tableDisplay struct {
 	Header []tableCell
 	Rows   [][]tableCell
-	Aligns []string
+}
+
+// codeDisplay holds what a code block needs. It is kept apart from the
+// other fields of a block, because only code blocks use it.
+type codeDisplay struct {
+	Code     string
+	CodeLang string
+	Mermaid  *mermaidGraph
 }
 
 type blockDisplay struct {
-	Plain    string
-	Segs     []inlineSeg
-	Code     string
-	CodeLang string
-	List     *listDisplay
-	Table    *tableDisplay
-	Quote    bool
-	Images   []docImage
-	Center   bool
+	Plain  string
+	Segs   []inlineSeg
+	Code   *codeDisplay
+	List   *listDisplay
+	Table  *tableDisplay
+	Images []docImage
+	Center bool
 }
 
 var (
@@ -322,45 +330,59 @@ func blockEnd(lines []string, start int) int {
 
 func newBlock(raw string) *Block {
 	b := &Block{Raw: raw}
-	b.Kind, b.Level, b.Lang = classifyBlock(raw)
+	b.Kind, b.Level = classifyBlock(raw)
 	b.Display = buildDisplay(b)
 	return b
 }
 
-func classifyBlock(raw string) (blockKind, int, string) {
+// isEmptyCodeBlock reports whether raw is a fenced code block with neither
+// content nor a language. Such a block has nothing to show, so emptying one
+// while editing deletes it instead of leaving an empty frame behind.
+func isEmptyCodeBlock(raw string) bool {
+	kind, _ := classifyBlock(raw)
+	if kind != kindCode {
+		return false
+	}
+	// The code body is read directly: building the whole display of the
+	// block would parse the text and the diagram for nothing.
+	code, lang := codeText(raw)
+	return strings.TrimSpace(code) == "" && strings.TrimSpace(lang) == ""
+}
+
+func classifyBlock(raw string) (blockKind, int) {
 	if strings.TrimSpace(raw) == "" {
-		return kindParagraph, 0, ""
+		return kindParagraph, 0
 	}
 	lines := strings.Split(raw, "\n")
 	first := lines[0]
-	if _, lang, ok := fenceInfo(first); ok {
-		return kindCode, 0, lang
+	if _, _, ok := fenceInfo(first); ok {
+		return kindCode, 0
 	}
 	if m := reATX.FindStringSubmatch(first); m != nil {
-		return kindHeading, len(m[1]), ""
+		return kindHeading, len(m[1])
 	}
 	if reHR.MatchString(first) {
-		return kindRule, 0, ""
+		return kindRule, 0
 	}
 	if len(lines) > 1 && reSetex.MatchString(lines[1]) {
 		if strings.HasPrefix(strings.TrimSpace(lines[1]), "=") {
-			return kindHeading, 1, ""
+			return kindHeading, 1
 		}
-		return kindHeading, 2, ""
+		return kindHeading, 2
 	}
 	if len(lines) > 1 && strings.Contains(first, "|") && reTable.MatchString(lines[1]) {
-		return kindTable, 0, ""
+		return kindTable, 0
 	}
 	if isQuoteLine(first) {
-		return kindQuote, 0, ""
+		return kindQuote, 0
 	}
 	if _, _, _, ok := listInfo(first); ok {
-		return kindList, 0, ""
+		return kindList, 0
 	}
 	if isIndentedCodeLine(first) {
-		return kindCode, 0, ""
+		return kindCode, 0
 	}
-	return kindParagraph, 0, ""
+	return kindParagraph, 0
 }
 
 func headingText(raw string) (int, string) {
@@ -449,25 +471,11 @@ func parseTableDisplay(raw string) *tableDisplay {
 		return nil
 	}
 	headerText := splitTableRow(lines[0])
-	sepText := splitTableRow(lines[1])
-	aligns := make([]string, len(sepText))
-	for i, s := range sepText {
-		s = strings.TrimSpace(s)
-		switch {
-		case strings.HasPrefix(s, ":") && strings.HasSuffix(s, ":"):
-			aligns[i] = "center"
-		case strings.HasSuffix(s, ":"):
-			aligns[i] = "right"
-		default:
-			aligns[i] = "left"
-		}
-	}
 	makeCell := func(s string) tableCell {
-		segs := parseInlineSegs(s)
-		plain, segs := assignPlain(segs)
+		plain, segs := parseInlineSegs(s)
 		return tableCell{Plain: plain, Segs: segs}
 	}
-	td := &tableDisplay{Aligns: aligns}
+	td := &tableDisplay{}
 	for _, h := range headerText {
 		td.Header = append(td.Header, makeCell(h))
 	}
@@ -487,23 +495,29 @@ func parseTableDisplay(raw string) *tableDisplay {
 
 func tablePlain(td *tableDisplay) string {
 	var sb strings.Builder
+	// The rune offset of the table text is tracked while it is written;
+	// measuring the builder again for every cell would make a table with
+	// many columns quadratic.
+	runes := 0
 	addCell := func(cell *tableCell) {
-		base := runeCount(sb.String())
 		for i := range cell.Segs {
-			cell.Segs[i].Start += base
+			cell.Segs[i].Start += runes
 		}
 		sb.WriteString(cell.Plain)
 		sb.WriteByte('\t')
+		runes += runeCount(cell.Plain) + 1
 	}
 	for i := range td.Header {
 		addCell(&td.Header[i])
 	}
 	sb.WriteByte('\n')
+	runes++
 	for ri := range td.Rows {
 		for ci := range td.Rows[ri] {
 			addCell(&td.Rows[ri][ci])
 		}
 		sb.WriteByte('\n')
+		runes++
 	}
 	return sb.String()
 }
@@ -512,16 +526,18 @@ func buildDisplay(b *Block) *blockDisplay {
 	switch b.Kind {
 	case kindCode:
 		code, lang := codeText(b.Raw)
-		return &blockDisplay{Plain: code, Code: code, CodeLang: lang}
+		cd := &codeDisplay{Code: code, CodeLang: lang}
+		if strings.EqualFold(lang, "mermaid") {
+			cd.Mermaid = parseMermaid(code)
+		}
+		return &blockDisplay{Plain: code, Code: cd}
 	case kindHeading:
 		_, text := headingText(b.Raw)
-		segs := parseInlineSegs(text)
-		plain, segs := assignPlain(segs)
+		plain, segs := parseInlineSegs(text)
 		return &blockDisplay{Plain: plain, Segs: segs}
 	case kindQuote:
-		segs := parseInlineSegs(quoteText(b.Raw))
-		plain, segs := assignPlain(segs)
-		return &blockDisplay{Plain: plain, Segs: segs, Quote: true}
+		plain, segs := parseInlineSegs(quoteText(b.Raw))
+		return &blockDisplay{Plain: plain, Segs: segs}
 	case kindList:
 		return buildListDisplay(b.Raw)
 	case kindTable:
@@ -533,18 +549,19 @@ func buildDisplay(b *Block) *blockDisplay {
 	case kindRule:
 		return &blockDisplay{}
 	default:
-		if images, textOnly, center := extractImages(b.Raw); len(images) > 0 {
-			segs := parseInlineSegs(textOnly)
-			plain, segs := assignPlain(segs)
+		// The paragraph is parsed once: the walk that collects the images
+		// also produces the inline segments of the text.
+		images, textOnly, center, plain, segs := parseParagraph(b.Raw)
+		if len(images) > 0 {
+			// The text left next to the images is a different source, so
+			// it needs its own parse.
+			plain, segs = parseInlineSegs(textOnly)
 			return &blockDisplay{Plain: plain, Segs: segs, Images: images, Center: center}
 		}
 		if text, ok := stripHTMLToText(b.Raw); ok {
-			segs := parseInlineSegs(text)
-			plain, segs := assignPlain(segs)
+			plain, segs = parseInlineSegs(text)
 			return &blockDisplay{Plain: plain, Segs: segs}
 		}
-		segs := parseInlineSegs(b.Raw)
-		plain, segs := assignPlain(segs)
 		return &blockDisplay{Plain: plain, Segs: segs}
 	}
 }
@@ -578,56 +595,88 @@ func buildListDisplay(raw string) *blockDisplay {
 		}
 		joined = m[2]
 	}
-	segs := parseInlineSegs(joined)
-	plain, segs := assignPlain(segs)
+	plain, segs := parseInlineSegs(joined)
 	ld.Segs = segs
 	return &blockDisplay{Plain: plain, Segs: segs, List: ld}
 }
 
-func assignPlain(segs []inlineSeg) (string, []inlineSeg) {
-	var sb strings.Builder
-	off := 0
-	for i := range segs {
-		segs[i].Start = off
-		sb.WriteString(segs[i].Text)
-		off += runeCount(segs[i].Text)
-	}
-	list := segs[:0]
-	for _, seg := range segs {
-		if seg.Text == "" {
-			continue
-		}
-		if len(list) > 0 && list[len(list)-1].Style == seg.Style && list[len(list)-1].Start+runeCount(list[len(list)-1].Text) == seg.Start {
-			list[len(list)-1].Text += seg.Text
-		} else {
-			list = append(list, seg)
-		}
-	}
-	return sb.String(), list
+// inlineBuilder collects the plain text of a block and the styled segments
+// it is made of. The text is written once and the segments only point into
+// it, so a block keeps a single copy of its content.
+type inlineBuilder struct {
+	buf   []byte
+	segs  []inlineSeg
+	runes int
 }
 
-func parseInlineSegs(src string) []inlineSeg {
-	source := []byte(src)
-	doc := inlineParser.Parser().Parse(text.NewReader(source))
-	var out []inlineSeg
-	add := func(s string, st inlineStyle) {
-		if s != "" {
-			out = append(out, inlineSeg{Text: s, Style: st})
-		}
+func (b *inlineBuilder) addBytes(p []byte, st inlineStyle) {
+	if len(p) == 0 {
+		return
 	}
+	start := len(b.buf)
+	b.buf = append(b.buf, p...)
+	b.addPiece(start, len(b.buf), st)
+	b.runes += utf8.RuneCount(p)
+}
+
+func (b *inlineBuilder) addString(s string, st inlineStyle) {
+	if s == "" {
+		return
+	}
+	start := len(b.buf)
+	b.buf = append(b.buf, s...)
+	b.addPiece(start, len(b.buf), st)
+	b.runes += utf8.RuneCountInString(s)
+}
+
+// addPiece records a piece of text. The pieces follow each other without a
+// gap, so a piece that shares the style of the one before it extends that
+// one instead of starting a new segment.
+func (b *inlineBuilder) addPiece(start, end int, st inlineStyle) {
+	if n := len(b.segs); n > 0 && b.segs[n-1].Style == st {
+		b.segs[n-1].TextEnd = int32(end)
+		return
+	}
+	b.segs = append(b.segs, inlineSeg{
+		TextStart: int32(start),
+		TextEnd:   int32(end),
+		Start:     b.runes,
+		Style:     st,
+	})
+}
+
+// result returns the plain text and the segments that describe it.
+//
+// Both are trimmed to their exact size: the builder and the segment slice
+// grow while the text is collected, and the unused tail of both would stay
+// in memory for as long as the document lives.
+func (b *inlineBuilder) result() (string, []inlineSeg) {
+	plain := string(b.buf)
+	if cap(b.segs)-len(b.segs) > 4 {
+		exact := make([]inlineSeg, len(b.segs))
+		copy(exact, b.segs)
+		b.segs = exact
+	}
+	return plain, b.segs
+}
+
+// walkInline walks an inline AST and collects the styled text pieces of the
+// source. When imgList is not nil, the images in the source are appended to
+// it and the raw HTML of the source is written to htmlOut.
+func walkInline(doc ast.Node, source []byte, b *inlineBuilder, imgList *[]docImage, htmlOut *strings.Builder) {
 	var walk func(n ast.Node, st inlineStyle)
 	walk = func(n ast.Node, st inlineStyle) {
 		switch n := n.(type) {
 		case *ast.Text:
-			add(string(n.Segment.Value(source)), st)
+			b.addBytes(n.Segment.Value(source), st)
 			if n.SoftLineBreak() {
-				add(" ", st)
+				b.addString(" ", st)
 			}
 			if n.HardLineBreak() {
-				add("\n", st)
+				b.addString("\n", st)
 			}
 		case *ast.String:
-			add(string(n.Value), st)
+			b.addBytes(n.Value, st)
 		case *ast.CodeSpan:
 			st.Code = true
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
@@ -649,9 +698,14 @@ func parseInlineSegs(src string) []inlineSeg {
 			}
 		case *ast.AutoLink:
 			st.Link = true
-			add(string(n.Label(source)), st)
+			b.addBytes(n.Label(source), st)
 		case *ast.Image:
-			st.Image = true
+			if imgList != nil {
+				*imgList = append(*imgList, docImage{
+					Src: string(n.Destination),
+					Alt: nodeAltText(n, source),
+				})
+			}
 			st.Link = true
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 				walk(c, st)
@@ -663,23 +717,39 @@ func parseInlineSegs(src string) []inlineSeg {
 			}
 		case *ast.RawHTML:
 			if n.Segments != nil {
-				var b strings.Builder
+				var tag strings.Builder
 				for i := 0; i < n.Segments.Len(); i++ {
 					seg := n.Segments.At(i)
-					b.Write(seg.Value(source))
+					value := seg.Value(source)
+					tag.Write(value)
+					if htmlOut != nil {
+						htmlOut.Write(value)
+					}
 				}
-				tag := strings.ToLower(b.String())
-				if strings.HasPrefix(tag, "<br") {
-					add("\n", st)
+				if strings.HasPrefix(strings.ToLower(tag.String()), "<br") {
+					b.addString("\n", st)
 				}
 				// Other inline HTML tags are not rendered as literal source.
+			}
+		case *ast.HTMLBlock:
+			if htmlOut != nil && n.Lines() != nil {
+				for i := 0; i < n.Lines().Len(); i++ {
+					line := n.Lines().At(i)
+					htmlOut.Write(line.Value(source))
+				}
+				if n.HasClosure() {
+					htmlOut.Write(n.ClosureLine.Value(source))
+				}
+			}
+			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
+				walk(c, st)
 			}
 		case *ast.ThematicBreak:
 			// handled at block level
 		default:
 			if n.Type() == ast.TypeBlock && n.Kind() == ast.KindParagraph {
-				if len(out) > 0 {
-					add("\n", inlineStyle{})
+				if len(b.segs) > 0 {
+					b.addString("\n", inlineStyle{})
 				}
 			}
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
@@ -690,10 +760,20 @@ func parseInlineSegs(src string) []inlineSeg {
 	for c := doc.FirstChild(); c != nil; c = c.NextSibling() {
 		walk(c, inlineStyle{})
 	}
-	if len(out) == 0 && src != "" {
-		add(src, inlineStyle{})
+}
+
+// parseInlineSegs parses the inline markup of a source and returns its plain
+// text together with the styled segments. The segment texts are slices of the
+// returned plain text, so the text of a block is held only once.
+func parseInlineSegs(src string) (string, []inlineSeg) {
+	source := []byte(src)
+	doc := inlineParser.Parser().Parse(text.NewReader(source))
+	var b inlineBuilder
+	walkInline(doc, source, &b, nil, nil)
+	if len(b.segs) == 0 && src != "" {
+		b.addString(src, inlineStyle{})
 	}
-	return out
+	return b.result()
 }
 
 // splitBlock replaces one edited block by the blocks parsed from its new
@@ -777,37 +857,32 @@ func (d *Document) Source() string {
 	return src
 }
 
-func (d *Document) PlainText() string {
-	var sb strings.Builder
-	for i, b := range d.Blocks {
-		if b.Display != nil {
-			sb.WriteString(b.Display.Plain)
-		}
-		if i != len(d.Blocks)-1 {
-			sb.WriteByte('\n')
-		}
-	}
-	return sb.String()
-}
-
+// WordCount counts the words of the document. The plain text is walked block
+// by block instead of being materialized as one string, so a large file does
+// not need a second copy of its text just to be counted.
 func (d *Document) WordCount() int {
-	plain := []rune(d.PlainText())
 	count := 0
 	inWord := false
-	for _, r := range plain {
-		if isCJK(r) {
-			count++
-			inWord = false
-			continue
+	for _, b := range d.Blocks {
+		if b.Display != nil {
+			for _, r := range b.Display.Plain {
+				if isCJK(r) {
+					count++
+					inWord = false
+					continue
+				}
+				if r == ' ' || r == '\n' || r == '\t' || r == '\r' {
+					inWord = false
+					continue
+				}
+				if !inWord {
+					count++
+					inWord = true
+				}
+			}
 		}
-		if r == ' ' || r == '\n' || r == '\t' || r == '\r' {
-			inWord = false
-			continue
-		}
-		if !inWord {
-			count++
-			inWord = true
-		}
+		// Blocks are separated by a newline in the plain text.
+		inWord = false
 	}
 	return count
 }

@@ -85,8 +85,9 @@ func runFileDialog(title, initial string, save bool) (string, error) {
 	} else {
 		flags |= ofnFileMustExist
 	}
+	owner, _, _ := procGetForegroundWindow.Call()
 	ofn := openFileNameW{
-		hwndOwner:    0,
+		hwndOwner:    uintptr(owner),
 		lpstrFilter:  filter,
 		nFilterIndex: 1,
 		lpstrFile:    &fileBuf[0],
