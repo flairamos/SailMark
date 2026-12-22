@@ -2,9 +2,12 @@ package main
 
 import (
 	"image"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	gioapp "gioui.org/app"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
@@ -254,6 +257,339 @@ func TestLayoutRecordsSpans(t *testing.T) {
 		if !seen[want] {
 			t.Fatalf("missing span for table cell %q (got %v)", want, seen)
 		}
+	}
+}
+
+func TestUndoRedoDocument(t *testing.T) {
+	doc := parseDocument("a\n\nb\n")
+	a := &App{doc: doc, docOpen: true, editIdx: -1, findCur: -1, pendingScrollBlock: -1}
+	a.pushUndo()
+	a.setBlockSource(0, "a1\n\nnew")
+	if len(a.doc.Blocks) != 3 {
+		t.Fatalf("blocks after split = %d", len(a.doc.Blocks))
+	}
+	if got, want := a.doc.Source(), "a1\n\nnew\n\nb\n"; got != want {
+		t.Fatalf("source = %q, want %q", got, want)
+	}
+	if !a.dirty {
+		t.Fatal("edit should mark document dirty")
+	}
+	a.undo()
+	if got, want := a.doc.Source(), "a\n\nb\n"; got != want {
+		t.Fatalf("after undo = %q, want %q", got, want)
+	}
+	if a.dirty {
+		t.Fatal("undo should restore the clean state")
+	}
+	a.redo()
+	if got, want := a.doc.Source(), "a1\n\nnew\n\nb\n"; got != want {
+		t.Fatalf("after redo = %q, want %q", got, want)
+	}
+	if !a.dirty {
+		t.Fatal("redo should restore the dirty state")
+	}
+
+	// A new change clears the redo stack.
+	a.undo()
+	a.pushUndo()
+	a.setBlockSource(0, "x")
+	if len(a.redoStack) != 0 {
+		t.Fatalf("redo stack should be cleared by a new edit, got %d", len(a.redoStack))
+	}
+	a.undo()
+	if got, want := a.doc.Source(), "a\n\nb\n"; got != want {
+		t.Fatalf("after second undo = %q, want %q", got, want)
+	}
+}
+
+func TestToggleTaskUndo(t *testing.T) {
+	a := &App{
+		doc:                parseDocument("- [ ] task\n"),
+		docOpen:            true,
+		editIdx:            -1,
+		findCur:            -1,
+		pendingScrollBlock: -1,
+	}
+	a.toggleTask(0)
+	if got, want := a.doc.Source(), "- [x] task\n"; got != want {
+		t.Fatalf("toggled source = %q, want %q", got, want)
+	}
+	if !a.dirty {
+		t.Fatal("task toggle should mark the document dirty")
+	}
+	a.undo()
+	if got, want := a.doc.Source(), "- [ ] task\n"; got != want {
+		t.Fatalf("undo source = %q, want %q", got, want)
+	}
+}
+
+func TestReplaceCurrentAndAll(t *testing.T) {
+	a := &App{
+		doc:                parseDocument("foo bar foo\n\nfoo\n"),
+		docOpen:            true,
+		editIdx:            -1,
+		findCur:            -1,
+		pendingScrollBlock: -1,
+	}
+	a.findOpen = true
+	a.updateFind("foo")
+	a.replaceEd.SetText("baz")
+	a.replaceCurrent()
+	if got, want := a.doc.Source(), "baz bar foo\n\nfoo\n"; got != want {
+		t.Fatalf("after replace current = %q, want %q", got, want)
+	}
+	if len(a.findMatches) != 2 {
+		t.Fatalf("matches after replace = %d, want 2", len(a.findMatches))
+	}
+	a.replaceCurrent()
+	if got, want := a.doc.Source(), "baz bar baz\n\nfoo\n"; got != want {
+		t.Fatalf("after second replace = %q, want %q", got, want)
+	}
+	a.replaceAll()
+	if got, want := a.doc.Source(), "baz bar baz\n\nbaz\n"; got != want {
+		t.Fatalf("after replace all = %q, want %q", got, want)
+	}
+	if len(a.findMatches) != 0 {
+		t.Fatalf("matches after replace all = %d", len(a.findMatches))
+	}
+	a.undo()
+	if got, want := a.doc.Source(), "baz bar baz\n\nfoo\n"; got != want {
+		t.Fatalf("undo replace all = %q, want %q", got, want)
+	}
+}
+
+func TestNewDocumentAndPending(t *testing.T) {
+	a := &App{
+		doc:                parseDocument("dirty\n"),
+		path:               "old.md",
+		docOpen:            true,
+		dirty:              true,
+		editIdx:            -1,
+		findCur:            -1,
+		pendingScrollBlock: -1,
+	}
+	a.undoStack = []docSnapshot{a.captureSnapshot()}
+	a.requestNew()
+	if a.modal == nil || a.modal.pending != "new" {
+		t.Fatalf("requestNew on dirty document should ask before discarding, modal=%+v", a.modal)
+	}
+	a.performPending()
+	if a.modal != nil || !a.docOpen || a.doc == nil || a.path != "" || a.dirty {
+		t.Fatalf("new document state wrong: modal=%+v open=%v doc=%v path=%q dirty=%v", a.modal, a.docOpen, a.doc, a.path, a.dirty)
+	}
+	if got := a.doc.Source(); got != "" {
+		t.Fatalf("new document source = %q", got)
+	}
+	if len(a.undoStack) != 0 || len(a.redoStack) != 0 {
+		t.Fatal("new document should start with empty history")
+	}
+}
+
+func TestScrollingShortcutsAndScrollbar(t *testing.T) {
+	a := &App{
+		docOpen:      true,
+		viewportRect: image.Rect(0, 0, 500, 300),
+		contentH:     2000,
+	}
+	a.scrollByPage(1)
+	if a.scroll != 240 {
+		t.Fatalf("page down scroll = %d, want 240", a.scroll)
+	}
+	a.scrollByPage(-1)
+	if a.scroll != 0 {
+		t.Fatalf("page up scroll = %d, want 0", a.scroll)
+	}
+	a.scrollToEdge(1)
+	if a.scroll != 1700 {
+		t.Fatalf("scroll to end = %d, want 1700", a.scroll)
+	}
+	a.scrollToEdge(-1)
+	if a.scroll != 0 {
+		t.Fatalf("scroll to top = %d, want 0", a.scroll)
+	}
+
+	a.scrollTrackTop = 8
+	a.scrollTrackH = 284
+	a.scrollThumbH = 60
+	a.scrollMax = 1700
+	a.scrollBarHit = image.Rect(485, 0, 500, 300)
+	a.scrollBarThumb = image.Rect(480, 8, 502, 68)
+	if !a.beginScrollbarDrag(image.Pt(490, 150)) {
+		t.Fatal("clicking the scrollbar track should start a drag")
+	}
+	if a.scroll != 850 {
+		t.Fatalf("track click scroll = %d, want 850", a.scroll)
+	}
+	a.dragScrollbar(image.Pt(490, 292))
+	if a.scroll != 1700 {
+		t.Fatalf("drag to bottom scroll = %d, want 1700", a.scroll)
+	}
+	a.scrollBarDrag = false
+	a.scroll = 100
+	if !a.beginScrollbarDrag(image.Pt(490, 20)) {
+		t.Fatal("clicking the thumb should start a drag")
+	}
+	if a.scroll != 100 {
+		t.Fatalf("thumb click should not jump, scroll = %d", a.scroll)
+	}
+	if a.scrollGrabOff != 12 {
+		t.Fatalf("thumb grab offset = %d, want 12", a.scrollGrabOff)
+	}
+}
+
+func TestLayoutRecordsLinksAndTasks(t *testing.T) {
+	fonts, err := loadFonts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := parseDocument("[site](https://example.com)\n\n- [ ] task")
+	a := &App{fonts: fonts, doc: doc, docOpen: true, editIdx: -1}
+	var ops op.Ops
+	gtx := layout.Context{Ops: &ops, Metric: unit.Metric{PxPerDp: 1, PxPerSp: 1}}
+	a.layoutBlock(gtx, 0, 380, image.Pt(30, 40))
+	if len(a.linkRects) == 0 {
+		t.Fatal("expected a clickable link rectangle")
+	}
+	foundLink := false
+	for _, lh := range a.linkRects {
+		if lh.url == "https://example.com" {
+			foundLink = true
+			center := lh.rect.Min.Add(lh.rect.Max).Div(2)
+			if got, ok := a.hitLink(center); !ok || got != "https://example.com" {
+				t.Fatalf("hitLink(%v) = %q, %v", center, got, ok)
+			}
+		}
+	}
+	if !foundLink {
+		t.Fatalf("link URL not recorded: %+v", a.linkRects)
+	}
+	a.layoutBlock(gtx, 1, 380, image.Pt(30, 120))
+	if len(a.taskRects) != 1 || a.taskRects[0].block != 1 {
+		t.Fatalf("task rectangles = %+v", a.taskRects)
+	}
+	center := a.taskRects[0].rect.Min.Add(a.taskRects[0].rect.Max).Div(2)
+	if _, ok := a.hitTask(center); !ok {
+		t.Fatal("task checkbox should be hit-testable")
+	}
+	a.handleViewportPressMods(gtx, center, 0)
+	if got, want := a.doc.Source(), "[site](https://example.com)\n\n- [x] task"; got != want {
+		t.Fatalf("after task click = %q, want %q", got, want)
+	}
+	a.undo()
+	if got, want := a.doc.Source(), "[site](https://example.com)\n\n- [ ] task"; got != want {
+		t.Fatalf("after task undo = %q, want %q", got, want)
+	}
+}
+
+func TestSaveThenUndoDirtyState(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "doc.md")
+	if err := os.WriteFile(path, []byte("a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	a := &App{editIdx: -1, findCur: -1, pendingScrollBlock: -1}
+	if err := a.openPath(path); err != nil {
+		t.Fatal(err)
+	}
+	a.pushUndo()
+	a.setBlockSource(0, "b")
+	if !a.dirty {
+		t.Fatal("edit should be dirty")
+	}
+	if !a.writeCurrentDocument() {
+		t.Fatal("save failed")
+	}
+	if a.dirty {
+		t.Fatal("save should clear dirty")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "b" {
+		t.Fatalf("saved file = %q, err=%v", data, err)
+	}
+	// Undoing after a save returns to content that differs from the file on
+	// disk, so the document must be dirty again.
+	a.undo()
+	if got := a.doc.Source(); got != "a" {
+		t.Fatalf("after undo = %q, want %q", got, "a")
+	}
+	if !a.dirty {
+		t.Fatal("undo after save should mark the document dirty")
+	}
+	// Redo returns to the saved content, which is clean again.
+	a.redo()
+	if got := a.doc.Source(); got != "b" {
+		t.Fatalf("after redo = %q, want %q", got, "b")
+	}
+	if a.dirty {
+		t.Fatal("redo back to saved content should be clean")
+	}
+}
+
+func TestSaveAsFinishSavePath(t *testing.T) {
+	dir := t.TempDir()
+	a := &App{
+		doc:                parseDocument("hello"),
+		docOpen:            true,
+		dirty:              true,
+		editIdx:            -1,
+		findCur:            -1,
+		pendingScrollBlock: -1,
+	}
+	a.stateID = 1
+	a.nextStateID = 1
+	dst := filepath.Join(dir, "copy")
+	a.finishSavePath(dst)
+	want := dst + ".md"
+	if a.path != want {
+		t.Fatalf("path = %q, want %q", a.path, want)
+	}
+	data, err := os.ReadFile(want)
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("saved file = %q, err=%v", data, err)
+	}
+	if a.dirty {
+		t.Fatal("save as should clear dirty")
+	}
+	// A failed save must keep the previous path.
+	a.dirty = true
+	bad := filepath.Join(dir, "missing-dir", "x.md")
+	oldPath := a.path
+	a.finishSavePath(bad)
+	if a.path != oldPath {
+		t.Fatalf("failed save changed path to %q, want %q", a.path, oldPath)
+	}
+	if !a.dirty {
+		t.Fatal("failed save should keep the document dirty")
+	}
+}
+
+func TestClosingInterceptsDirtyDocument(t *testing.T) {
+	a := &App{
+		doc:                parseDocument("x"),
+		docOpen:            true,
+		dirty:              true,
+		editIdx:            -1,
+		findCur:            -1,
+		pendingScrollBlock: -1,
+	}
+	a.handleClosing(&gioapp.ClosingEvent{})
+	if a.modal == nil || a.modal.pending != "exit" {
+		t.Fatalf("closing a dirty document should prompt, modal=%+v", a.modal)
+	}
+	a.closeModal()
+	if a.modal != nil {
+		t.Fatal("cancel should close the prompt")
+	}
+	a.dirty = false
+	a.handleClosing(&gioapp.ClosingEvent{})
+	if a.modal != nil {
+		t.Fatal("closing a clean document should not prompt")
+	}
+	a.dirty = true
+	a.handleClosing(&gioapp.ClosingEvent{})
+	a.performPending()
+	if !a.allowClose {
+		t.Fatal("discarding the prompt should allow the window to close")
 	}
 }
 

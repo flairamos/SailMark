@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -47,6 +49,10 @@ type inlineStyle struct {
 	Code   bool
 	Link   bool
 	Strike bool
+	// URL is the link target of a linked run of text. Keeping it in the
+	// style makes the renderer record clickable rectangles without a second
+	// lookup and stops adjacent links with different targets from merging.
+	URL string
 }
 
 type inlineSeg struct {
@@ -103,8 +109,11 @@ var (
 	reHR    = regexp.MustCompile(`^ {0,3}((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})$`)
 	reList  = regexp.MustCompile(`^(\s*)([-+*]|\d{1,9}[.)])(\s+)(.*)$`)
 	reTable = regexp.MustCompile(`^ {0,3}\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$`)
-	reTask  = regexp.MustCompile(`^\[([ xX])\]\s+(.*)$`)
+	reTask  = regexp.MustCompile(`(?s)^\[([ xX])\]\s+(.*)$`)
 	reQuote = regexp.MustCompile(`^ {0,3}>\s?(.*)$`)
+	// reTaskRaw matches a task marker on the first line of a list item while
+	// keeping the list marker and indentation intact for the toggle rewrite.
+	reTaskRaw = regexp.MustCompile(`^(\s*(?:[-+*]|\d{1,9}[.)])\s+)\[([ xX])\]`)
 
 	inlineParser = goldmark.New(goldmark.WithExtensions(extension.GFM))
 )
@@ -600,6 +609,22 @@ func buildListDisplay(raw string) *blockDisplay {
 	return &blockDisplay{Plain: plain, Segs: segs, List: ld}
 }
 
+// toggleTaskRaw flips the task marker on the first line of a list item while
+// leaving the list marker, indentation and the rest of the source untouched.
+func toggleTaskRaw(raw string) (string, bool) {
+	loc := reTaskRaw.FindStringSubmatchIndex(raw)
+	if loc == nil || len(loc) < 6 || loc[4] < 0 || loc[5] > len(raw) || loc[4] >= loc[5] {
+		return raw, false
+	}
+	b := []byte(raw)
+	if b[loc[4]] == ' ' {
+		b[loc[4]] = 'x'
+	} else {
+		b[loc[4]] = ' '
+	}
+	return string(b), true
+}
+
 // inlineBuilder collects the plain text of a block and the styled segments
 // it is made of. The text is written once and the segments only point into
 // it, so a block keeps a single copy of its content.
@@ -607,6 +632,53 @@ type inlineBuilder struct {
 	buf   []byte
 	segs  []inlineSeg
 	runes int
+	// mapStarts and mapEnds are only populated on the replacement code path.
+	// They record the source byte range of every plain rune, so a match found
+	// in the rendered text can be edited in the original Markdown source.
+	mapStarts  []int
+	mapEnds    []int
+	mapInvalid bool
+}
+
+func (b *inlineBuilder) recordMapped(start, end int) {
+	if b.mapStarts != nil {
+		b.mapStarts = append(b.mapStarts, start)
+		b.mapEnds = append(b.mapEnds, end)
+	}
+}
+
+// addSourceBytes appends bytes that are a direct slice of the source text.
+func (b *inlineBuilder) addSourceBytes(p []byte, st inlineStyle, rawStart int) {
+	if len(p) == 0 {
+		return
+	}
+	start := len(b.buf)
+	b.buf = append(b.buf, p...)
+	for i := 0; i < len(p); {
+		_, size := utf8.DecodeRune(p[i:])
+		if size <= 0 {
+			size = 1
+		}
+		b.recordMapped(rawStart+i, rawStart+i+size)
+		i += size
+	}
+	b.addPiece(start, len(b.buf), st)
+	b.runes += utf8.RuneCount(p)
+}
+
+// addMappedString appends generated text that has no one-to-one source span,
+// mapping it to the given source byte position.
+func (b *inlineBuilder) addMappedString(s string, st inlineStyle, rawPos int) {
+	if s == "" {
+		return
+	}
+	start := len(b.buf)
+	b.buf = append(b.buf, s...)
+	for range s {
+		b.recordMapped(rawPos, rawPos)
+	}
+	b.addPiece(start, len(b.buf), st)
+	b.runes += utf8.RuneCountInString(s)
 }
 
 func (b *inlineBuilder) addBytes(p []byte, st inlineStyle) {
@@ -625,6 +697,11 @@ func (b *inlineBuilder) addString(s string, st inlineStyle) {
 	}
 	start := len(b.buf)
 	b.buf = append(b.buf, s...)
+	if b.mapStarts != nil {
+		for range s {
+			b.recordMapped(0, 0)
+		}
+	}
 	b.addPiece(start, len(b.buf), st)
 	b.runes += utf8.RuneCountInString(s)
 }
@@ -668,15 +745,34 @@ func walkInline(doc ast.Node, source []byte, b *inlineBuilder, imgList *[]docIma
 	walk = func(n ast.Node, st inlineStyle) {
 		switch n := n.(type) {
 		case *ast.Text:
-			b.addBytes(n.Segment.Value(source), st)
-			if n.SoftLineBreak() {
-				b.addString(" ", st)
-			}
-			if n.HardLineBreak() {
-				b.addString("\n", st)
+			seg := n.Segment
+			if b.mapStarts != nil {
+				b.addSourceBytes(seg.Value(source), st, seg.Start)
+				if n.SoftLineBreak() {
+					b.addMappedString(" ", st, seg.Stop)
+				}
+				if n.HardLineBreak() {
+					b.addMappedString("\n", st, seg.Stop)
+				}
+			} else {
+				b.addBytes(seg.Value(source), st)
+				if n.SoftLineBreak() {
+					b.addString(" ", st)
+				}
+				if n.HardLineBreak() {
+					b.addString("\n", st)
+				}
 			}
 		case *ast.String:
-			b.addBytes(n.Value, st)
+			if b.mapStarts != nil {
+				// Entity and escape replacements are synthesized by goldmark
+				// and have no one-to-one source span. Fall back to searching
+				// the raw block when such a node is present.
+				b.mapInvalid = true
+				b.addMappedString(string(n.Value), st, 0)
+			} else {
+				b.addBytes(n.Value, st)
+			}
 		case *ast.CodeSpan:
 			st.Code = true
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
@@ -693,12 +789,27 @@ func walkInline(doc ast.Node, source []byte, b *inlineBuilder, imgList *[]docIma
 			}
 		case *ast.Link:
 			st.Link = true
+			st.URL = string(n.Destination)
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 				walk(c, st)
 			}
 		case *ast.AutoLink:
 			st.Link = true
-			b.addBytes(n.Label(source), st)
+			if n.AutoLinkType == ast.AutoLinkEmail {
+				st.URL = "mailto:" + string(n.Label(source))
+			} else {
+				st.URL = string(n.URL(source))
+			}
+			label := n.Label(source)
+			if b.mapStarts != nil {
+				rawPos := bytes.Index(source, label)
+				if rawPos < 0 {
+					rawPos = 0
+				}
+				b.addSourceBytes(label, st, rawPos)
+			} else {
+				b.addBytes(label, st)
+			}
 		case *ast.Image:
 			if imgList != nil {
 				*imgList = append(*imgList, docImage{
@@ -707,6 +818,7 @@ func walkInline(doc ast.Node, source []byte, b *inlineBuilder, imgList *[]docIma
 				})
 			}
 			st.Link = true
+			st.URL = string(n.Destination)
 			for c := n.FirstChild(); c != nil; c = c.NextSibling() {
 				walk(c, st)
 			}
@@ -727,7 +839,11 @@ func walkInline(doc ast.Node, source []byte, b *inlineBuilder, imgList *[]docIma
 					}
 				}
 				if strings.HasPrefix(strings.ToLower(tag.String()), "<br") {
-					b.addString("\n", st)
+					if b.mapStarts != nil && n.Segments.Len() > 0 {
+						b.addMappedString("\n", st, n.Segments.At(0).Start)
+					} else {
+						b.addString("\n", st)
+					}
 				}
 				// Other inline HTML tags are not rendered as literal source.
 			}
@@ -774,6 +890,591 @@ func parseInlineSegs(src string) (string, []inlineSeg) {
 		b.addString(src, inlineStyle{})
 	}
 	return b.result()
+}
+
+// parseInlineMapped parses inline markup like parseInlineSegs and also returns
+// the byte range in src of every rune of the plain text. The mapping is used
+// only while replacing text, never for normal rendering.
+func parseInlineMapped(src string) (string, []inlineSeg, []int, []int) {
+	source := []byte(src)
+	doc := inlineParser.Parser().Parse(text.NewReader(source))
+	b := inlineBuilder{
+		mapStarts: make([]int, 0, len(src)),
+		mapEnds:   make([]int, 0, len(src)),
+	}
+	walkInline(doc, source, &b, nil, nil)
+	if len(b.segs) == 0 && src != "" {
+		b.addSourceBytes(source, inlineStyle{}, 0)
+	}
+	plain, segs := b.result()
+	if b.mapInvalid || len(b.mapStarts) != runeCount(plain) || len(b.mapEnds) != len(b.mapStarts) {
+		return plain, segs, nil, nil
+	}
+	return plain, segs, b.mapStarts, b.mapEnds
+}
+
+// byteMap describes a piece of Markdown text together with a mapping from
+// each byte boundary in text back to a byte offset in the original block raw.
+// raw has len(text)+1 entries.
+type byteMap struct {
+	text string
+	raw  []int
+}
+
+type rawByteMapBuilder struct {
+	text []byte
+	raw  []int
+}
+
+func (b *rawByteMapBuilder) addRaw(raw string, start, end int) {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(raw) {
+		end = len(raw)
+	}
+	if start >= end {
+		return
+	}
+	for i := start; i < end; i++ {
+		b.raw = append(b.raw, i)
+		b.text = append(b.text, raw[i])
+	}
+}
+
+func (b *rawByteMapBuilder) addAt(s string, rawPos int) {
+	for i := 0; i < len(s); i++ {
+		b.raw = append(b.raw, rawPos)
+		b.text = append(b.text, s[i])
+	}
+}
+
+func (b *rawByteMapBuilder) finish(rawLen int) byteMap {
+	b.raw = append(b.raw, rawLen)
+	return byteMap{text: string(b.text), raw: b.raw}
+}
+
+func identityByteMap(raw string) byteMap {
+	rawMap := make([]int, len(raw)+1)
+	for i := range rawMap {
+		rawMap[i] = i
+	}
+	return byteMap{text: raw, raw: rawMap}
+}
+
+func sliceByteMap(raw string, start, end int) byteMap {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(raw) {
+		end = len(raw)
+	}
+	if start > end {
+		start = end
+	}
+	text := raw[start:end]
+	rawMap := make([]int, len(text)+1)
+	for i := range rawMap {
+		rawMap[i] = start + i
+	}
+	return byteMap{text: text, raw: rawMap}
+}
+
+func lineStartOffsets(lines []string) []int {
+	starts := make([]int, len(lines))
+	pos := 0
+	for i, line := range lines {
+		starts[i] = pos
+		pos += len(line) + 1
+	}
+	return starts
+}
+
+func headingByteMap(raw string) (byteMap, bool) {
+	lines := strings.Split(raw, "\n")
+	if len(lines) == 0 {
+		return byteMap{}, false
+	}
+	if loc := reATX.FindStringSubmatchIndex(lines[0]); loc != nil {
+		if len(loc) < 6 || loc[4] < 0 || loc[5] < 0 {
+			return sliceByteMap(raw, 0, 0), true
+		}
+		group := lines[0][loc[4]:loc[5]]
+		text := strings.TrimSpace(group)
+		text = strings.TrimSpace(strings.TrimRight(text, "#"))
+		rel := 0
+		if text != "" {
+			idx := strings.Index(group, text)
+			if idx < 0 {
+				return byteMap{}, false
+			}
+			rel = idx
+		}
+		start := loc[4] + rel
+		return sliceByteMap(raw, start, start+len(text)), true
+	}
+	if len(lines) > 1 && reSetex.MatchString(lines[1]) {
+		text := strings.TrimSpace(lines[0])
+		rel := 0
+		if text != "" {
+			if idx := strings.Index(lines[0], text); idx >= 0 {
+				rel = idx
+			}
+		}
+		return sliceByteMap(raw, rel, rel+len(text)), true
+	}
+	return byteMap{}, false
+}
+
+func quoteByteMap(raw string) byteMap {
+	lines := strings.Split(raw, "\n")
+	starts := lineStartOffsets(lines)
+	var b rawByteMapBuilder
+	for i, line := range lines {
+		if i > 0 {
+			b.addAt("\n", starts[i]-1)
+		}
+		if loc := reQuote.FindStringSubmatchIndex(line); loc != nil && loc[2] >= 0 && loc[3] >= 0 {
+			b.addRaw(raw, starts[i]+loc[2], starts[i]+loc[3])
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		rel := 0
+		if trimmed != "" {
+			if idx := strings.Index(line, trimmed); idx >= 0 {
+				rel = idx
+			}
+		}
+		b.addRaw(raw, starts[i]+rel, starts[i]+rel+len(trimmed))
+	}
+	return b.finish(len(raw))
+}
+
+func listByteMap(raw string) byteMap {
+	lines := strings.Split(raw, "\n")
+	if len(lines) == 0 {
+		return identityByteMap(raw)
+	}
+	starts := lineStartOffsets(lines)
+	indent, _, _, _ := listInfo(lines[0])
+	var b rawByteMapBuilder
+	for i, line := range lines {
+		if i > 0 {
+			b.addAt("\n", starts[i]-1)
+		}
+		if i == 0 {
+			loc := reList.FindStringSubmatchIndex(line)
+			if loc == nil || len(loc) < 10 || loc[8] < 0 || loc[9] < 0 {
+				return identityByteMap(raw)
+			}
+			b.addRaw(raw, starts[0]+loc[8], starts[0]+loc[9])
+			continue
+		}
+		cut := 0
+		for cut < len(line) && cut < indent+2 && (line[cut] == ' ' || line[cut] == '\t') {
+			cut++
+		}
+		b.addRaw(raw, starts[i]+cut, starts[i]+len(line))
+	}
+	bm := b.finish(len(raw))
+	if loc := reTask.FindStringSubmatchIndex(bm.text); loc != nil && loc[4] >= 0 && loc[4] <= len(bm.text) {
+		prefix := loc[4]
+		bm.text = bm.text[prefix:]
+		bm.raw = bm.raw[prefix:]
+	}
+	return bm
+}
+
+func codeByteMap(raw string) (byteMap, bool) {
+	lines := strings.Split(raw, "\n")
+	starts := lineStartOffsets(lines)
+	type bodyLine struct {
+		lineIdx int
+		start   int
+		end     int
+	}
+	var body []bodyLine
+	if fence, _, ok := fenceInfo(lines[0]); ok {
+		end := len(lines)
+		if end > 1 {
+			trim := strings.TrimSpace(lines[end-1])
+			if len(trim) >= len(fence) && strings.HasPrefix(trim, strings.Repeat(string(fence[0]), len(fence))) {
+				end--
+			}
+		}
+		for i := 1; i < end; i++ {
+			body = append(body, bodyLine{lineIdx: i, start: starts[i], end: starts[i] + len(lines[i])})
+		}
+	} else {
+		for i, line := range lines {
+			cut := 0
+			if strings.HasPrefix(line, "\t") {
+				cut = 1
+			} else if strings.HasPrefix(line, "    ") {
+				cut = 4
+			}
+			body = append(body, bodyLine{lineIdx: i, start: starts[i] + cut, end: starts[i] + len(line)})
+		}
+	}
+	var b rawByteMapBuilder
+	for i, bl := range body {
+		if i > 0 {
+			b.addAt("\n", starts[bl.lineIdx]-1)
+		}
+		b.addRaw(raw, bl.start, bl.end)
+	}
+	bm := b.finish(len(raw))
+	code, _ := codeText(raw)
+	if bm.text != code {
+		return byteMap{}, false
+	}
+	return bm, true
+}
+
+// inlineSourceMapForBlock returns the inline Markdown text of a block and a
+// mapping of its bytes back to the block source. Paragraphs with images or raw
+// HTML use a simpler fallback because their rendered text is transformed more
+// heavily.
+func inlineSourceMapForBlock(b *Block) (byteMap, bool) {
+	if b == nil {
+		return byteMap{}, false
+	}
+	switch b.Kind {
+	case kindParagraph:
+		if b.Display != nil && len(b.Display.Images) > 0 {
+			return byteMap{}, false
+		}
+		if _, ok := stripHTMLToText(b.Raw); ok {
+			return byteMap{}, false
+		}
+		return identityByteMap(b.Raw), true
+	case kindHeading:
+		return headingByteMap(b.Raw)
+	case kindQuote:
+		return quoteByteMap(b.Raw), true
+	case kindList:
+		return listByteMap(b.Raw), true
+	}
+	return byteMap{}, false
+}
+
+type rawEdit struct {
+	start int
+	end   int
+	text  string
+	match int
+}
+
+// appendMappedEdits turns one plain-text match into one or more raw edits.
+// A match can span inline formatting, so its runes may map to several
+// contiguous source pieces separated by Markdown delimiters. The first piece
+// receives the replacement text and the remaining pieces are deleted, which
+// keeps the delimiters balanced instead of slicing across them.
+func appendMappedEdits(edits []rawEdit, runStarts, runEnds []int, rawMap []int, rawLen int, m findMatch, matchIdx int, replacement string) []rawEdit {
+	if m.Start < 0 || m.End > len(runStarts) || m.Start >= m.End {
+		return edits
+	}
+	type span struct{ start, end int }
+	var spans []span
+	for i := m.Start; i < m.End; i++ {
+		ts := runStarts[i]
+		te := runEnds[i]
+		if ts < 0 || te < ts || te >= len(rawMap) {
+			continue
+		}
+		rs := rawMap[ts]
+		re := rawMap[te]
+		if rs < 0 || re < rs || re > rawLen {
+			continue
+		}
+		if rs == re {
+			// Zero-width generated mapping (for example a soft line break
+			// space). It has no source byte range of its own.
+			continue
+		}
+		if n := len(spans); n > 0 && spans[n-1].end == rs {
+			spans[n-1].end = re
+		} else {
+			spans = append(spans, span{start: rs, end: re})
+		}
+	}
+	if len(spans) == 0 {
+		return edits
+	}
+	for i, sp := range spans {
+		text := ""
+		if i == 0 {
+			text = replacement
+		}
+		edits = append(edits, rawEdit{start: sp.start, end: sp.end, text: text, match: matchIdx})
+	}
+	return edits
+}
+
+type byteSpan struct {
+	start int
+	end   int
+}
+
+// splitTableRowSourceSpans mirrors splitTableRow but keeps byte spans relative
+// to line so replacements can be written back to the exact cell source.
+func splitTableRowSourceSpans(line string) []byteSpan {
+	trimmed := strings.TrimSpace(line)
+	base := 0
+	if trimmed != "" {
+		if idx := strings.Index(line, trimmed); idx >= 0 {
+			base = idx
+		}
+	}
+	t := trimmed
+	if strings.HasPrefix(t, "|") {
+		t = t[1:]
+		base++
+	}
+	if strings.HasSuffix(t, "|") {
+		t = t[:len(t)-1]
+	}
+	if t == "" {
+		return []byteSpan{{start: base, end: base}}
+	}
+	var out []byteSpan
+	cur := 0
+	for {
+		idx := strings.IndexByte(t[cur:], '|')
+		end := len(t)
+		if idx >= 0 {
+			end = cur + idx
+		}
+		part := t[cur:end]
+		ptrim := strings.TrimSpace(part)
+		rel := 0
+		if ptrim != "" {
+			if j := strings.Index(part, ptrim); j >= 0 {
+				rel = j
+			}
+		}
+		start := base + cur + rel
+		out = append(out, byteSpan{start: start, end: start + len(ptrim)})
+		if idx < 0 {
+			break
+		}
+		cur = end + 1
+	}
+	return out
+}
+
+type tableCellSource struct {
+	rawStart int
+	rawEnd   int
+	source   string
+	plain    string
+	runes    int
+}
+
+func tableCellSourceRows(raw string) [][]tableCellSource {
+	lines := strings.Split(raw, "\n")
+	starts := lineStartOffsets(lines)
+	var rows [][]tableCellSource
+	if len(lines) == 0 {
+		return rows
+	}
+	addRow := func(lineIdx int) {
+		line := lines[lineIdx]
+		spans := splitTableRowSourceSpans(line)
+		row := make([]tableCellSource, 0, len(spans))
+		for _, sp := range spans {
+			start := starts[lineIdx] + sp.start
+			end := starts[lineIdx] + sp.end
+			if start < 0 {
+				start = 0
+			}
+			if end > len(raw) {
+				end = len(raw)
+			}
+			if start > end {
+				start = end
+			}
+			source := raw[start:end]
+			plain, _ := parseInlineSegs(source)
+			row = append(row, tableCellSource{
+				rawStart: start,
+				rawEnd:   end,
+				source:   source,
+				plain:    plain,
+				runes:    runeCount(plain),
+			})
+		}
+		rows = append(rows, row)
+	}
+	addRow(0)
+	for i := 2; i < len(lines); i++ {
+		if isBlankLine(lines[i]) {
+			continue
+		}
+		addRow(i)
+	}
+	return rows
+}
+
+// tableRawEdits maps matches in the flattened table plain text back to edits in
+// the cell source. Matches spanning a tab/newline separator are skipped.
+func tableRawEdits(b *Block, matches []findMatch, replacement string) ([]rawEdit, bool) {
+	rows := tableCellSourceRows(b.Raw)
+	if len(rows) == 0 {
+		return nil, false
+	}
+	plainPos := 0
+	var edits []rawEdit
+	for _, row := range rows {
+		for _, cell := range row {
+			cellStart := plainPos
+			cellEnd := cellStart + cell.runes
+			for mi, m := range matches {
+				if m.Start < cellStart || m.End > cellEnd || m.Start >= m.End {
+					continue
+				}
+				plain, _, starts, ends := parseInlineMapped(cell.source)
+				if plain != cell.plain || starts == nil || ends == nil {
+					continue
+				}
+				rawMap := make([]int, len(cell.source)+1)
+				for i := range rawMap {
+					rawMap[i] = cell.rawStart + i
+				}
+				rel := findMatch{Block: m.Block, Start: m.Start - cellStart, End: m.End - cellStart}
+				edits = appendMappedEdits(edits, starts, ends, rawMap, len(b.Raw), rel, mi, replacement)
+			}
+			plainPos = cellEnd + 1 // trailing tab
+		}
+		plainPos++ // row newline
+	}
+	return edits, len(edits) > 0
+}
+
+func runeByteOffsets(s string) []int {
+	offsets := make([]int, 0, utf8.RuneCountInString(s)+1)
+	for i := range s {
+		offsets = append(offsets, i)
+	}
+	offsets = append(offsets, len(s))
+	return offsets
+}
+
+func fallbackRawEdits(b *Block, matches []findMatch, replacement string) ([]rawEdit, bool) {
+	if b == nil || b.Display == nil {
+		return nil, false
+	}
+	runes := []rune(b.Display.Plain)
+	cursor := 0
+	var edits []rawEdit
+	for mi, m := range matches {
+		if m.Start < 0 || m.End > len(runes) || m.Start >= m.End {
+			continue
+		}
+		needle := string(runes[m.Start:m.End])
+		if needle == "" || cursor > len(b.Raw) {
+			continue
+		}
+		idx := strings.Index(b.Raw[cursor:], needle)
+		if idx < 0 {
+			continue
+		}
+		start := cursor + idx
+		end := start + len(needle)
+		edits = append(edits, rawEdit{start: start, end: end, text: replacement, match: mi})
+		cursor = end
+	}
+	return edits, len(edits) > 0
+}
+
+func blockRawEdits(b *Block, matches []findMatch, replacement string) ([]rawEdit, bool) {
+	if b == nil || len(matches) == 0 || b.Display == nil {
+		return nil, false
+	}
+	switch b.Kind {
+	case kindCode:
+		bm, ok := codeByteMap(b.Raw)
+		if !ok {
+			return fallbackRawEdits(b, matches, replacement)
+		}
+		offsets := runeByteOffsets(bm.text)
+		var edits []rawEdit
+		for mi, m := range matches {
+			if m.Start < 0 || m.End >= len(offsets) || m.Start >= m.End {
+				continue
+			}
+			runStarts := make([]int, m.End-m.Start)
+			runEnds := make([]int, m.End-m.Start)
+			for i := m.Start; i < m.End; i++ {
+				runStarts[i-m.Start] = offsets[i]
+				runEnds[i-m.Start] = offsets[i+1]
+			}
+			rel := findMatch{Block: m.Block, Start: 0, End: len(runStarts)}
+			edits = appendMappedEdits(edits, runStarts, runEnds, bm.raw, len(b.Raw), rel, mi, replacement)
+		}
+		if len(edits) > 0 {
+			return edits, true
+		}
+		return fallbackRawEdits(b, matches, replacement)
+	case kindTable:
+		if edits, ok := tableRawEdits(b, matches, replacement); ok {
+			return edits, true
+		}
+		return nil, false
+	case kindRule:
+		return nil, false
+	}
+	sm, ok := inlineSourceMapForBlock(b)
+	if !ok {
+		return fallbackRawEdits(b, matches, replacement)
+	}
+	plain, _, starts, ends := parseInlineMapped(sm.text)
+	if plain != b.Display.Plain || starts == nil || ends == nil {
+		return fallbackRawEdits(b, matches, replacement)
+	}
+	var edits []rawEdit
+	for mi, m := range matches {
+		edits = appendMappedEdits(edits, starts, ends, sm.raw, len(b.Raw), m, mi, replacement)
+	}
+	if len(edits) > 0 {
+		return edits, true
+	}
+	return fallbackRawEdits(b, matches, replacement)
+}
+
+// replaceBlockMatches replaces the given plain-text matches in one block and
+// returns the new source and the number of matches replaced.
+func replaceBlockMatches(b *Block, matches []findMatch, replacement string) (string, int) {
+	if b == nil || len(matches) == 0 {
+		return "", 0
+	}
+	edits, ok := blockRawEdits(b, matches, replacement)
+	if !ok || len(edits) == 0 {
+		return b.Raw, 0
+	}
+	sort.SliceStable(edits, func(i, j int) bool {
+		if edits[i].start != edits[j].start {
+			return edits[i].start < edits[j].start
+		}
+		return edits[i].end < edits[j].end
+	})
+	var sb strings.Builder
+	pos := 0
+	applied := make(map[int]bool)
+	for _, e := range edits {
+		if e.start < pos || e.end > len(b.Raw) || e.start > e.end || e.start < 0 {
+			continue
+		}
+		sb.WriteString(b.Raw[pos:e.start])
+		sb.WriteString(e.text)
+		pos = e.end
+		applied[e.match] = true
+	}
+	if len(applied) == 0 {
+		return b.Raw, 0
+	}
+	sb.WriteString(b.Raw[pos:])
+	return sb.String(), len(applied)
 }
 
 // splitBlock replaces one edited block by the blocks parsed from its new

@@ -174,8 +174,10 @@ func (a *App) layoutMenu(gtx layout.Context) layout.Dimensions {
 	return dims
 }
 
+const findBarHeightDp = 90
+
 func (a *App) layoutFindBar(gtx layout.Context) layout.Dimensions {
-	h := gtx.Dp(unit.Dp(52))
+	h := gtx.Dp(unit.Dp(findBarHeightDp))
 	w := gtx.Constraints.Max.X
 	gtx.Constraints.Min.Y = h
 	gtx.Constraints.Max.Y = h
@@ -195,26 +197,52 @@ func (a *App) layoutFindBar(gtx layout.Context) layout.Dimensions {
 		countColor = colDanger
 	}
 
+	rowCtx := func(gtx layout.Context) layout.Context {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+		return gtx
+	}
 	return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(18), Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Flexed(1, a.layoutFindInput),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(12)) }),
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return a.labelNow(gtx, count, textStyle{size: unit.Sp(12.5), color: countColor})
-				})
+				gtx = rowCtx(gtx)
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, a.layoutFindInput),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(12)) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return a.labelNow(gtx, count, textStyle{size: unit.Sp(12.5), color: countColor})
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(10)) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.textButton(gtx, "上一个", &a.findPrev, len(a.findMatches) > 0, false, func() { a.findNext(-1) })
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(4)) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.textButton(gtx, "下一个", &a.findNextBtn, len(a.findMatches) > 0, false, func() { a.findNext(1) })
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(6)) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.textButton(gtx, "×", &a.findClose, true, false, a.closeFind)
+					}),
+				)
 			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(10)) }),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.textButton(gtx, "上一个", &a.findPrev, len(a.findMatches) > 0, false, func() { a.findNext(-1) })
+				return layout.Dimensions{Size: image.Pt(0, gtx.Dp(unit.Dp(6)))}
 			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(4)) }),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.textButton(gtx, "下一个", &a.findNextBtn, len(a.findMatches) > 0, false, func() { a.findNext(1) })
-			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(6)) }),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.textButton(gtx, "×", &a.findClose, true, false, a.closeFind)
+				gtx = rowCtx(gtx)
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, a.layoutReplaceInput),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(10)) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.textButton(gtx, "替换", &a.replaceOneBtn, len(a.findMatches) > 0, false, a.replaceCurrent)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions { return a.spacer(gtx, unit.Dp(4)) }),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.textButton(gtx, "全部替换", &a.replaceAllBtn, len(a.findMatches) > 0, false, a.replaceAll)
+					}),
+				)
 			}),
 		)
 	})
@@ -222,6 +250,20 @@ func (a *App) layoutFindBar(gtx layout.Context) layout.Dimensions {
 
 func (a *App) layoutFindInput(gtx layout.Context) layout.Dimensions {
 	a.processFindEditor(gtx)
+	dims := a.layoutEditorBox(gtx, &a.findEd, "查找内容")
+	if a.findFocusWait {
+		gtx.Execute(key.FocusCmd{Tag: &a.findEd})
+		a.findFocusWait = false
+	}
+	return dims
+}
+
+func (a *App) layoutReplaceInput(gtx layout.Context) layout.Dimensions {
+	a.processReplaceEditor(gtx)
+	return a.layoutEditorBox(gtx, &a.replaceEd, "替换为")
+}
+
+func (a *App) layoutEditorBox(gtx layout.Context, editor *widget.Editor, placeholder string) layout.Dimensions {
 	h := gtx.Dp(unit.Dp(34))
 	w := gtx.Constraints.Max.X
 	gtx.Constraints.Min.Y = h
@@ -235,23 +277,19 @@ func (a *App) layoutFindInput(gtx layout.Context) layout.Dimensions {
 		ed := gtx
 		ed.Constraints.Min = image.Pt(gtx.Constraints.Max.X, 0)
 		ed.Constraints.Max = image.Pt(gtx.Constraints.Max.X, h)
-		dims := a.findEd.Layout(ed, a.fonts.shaper, a.fonts.body, st.size,
+		dims := editor.Layout(ed, a.fonts.shaper, a.fonts.body, st.size,
 			colorMaterial(gtx.Ops, st.color),
 			colorMaterial(gtx.Ops, withAlpha(colAccent, 0x55)),
 		)
-		if a.findEd.Text() == "" {
+		if editor.Text() == "" {
 			ph := textStyle{size: unit.Sp(14), color: colTextFaint}
-			a.drawLabel(gtx, "查找内容", ph, 0, (h-gtx.Sp(unit.Sp(18)))/2)
+			a.drawLabel(gtx, placeholder, ph, 0, (h-gtx.Sp(unit.Sp(18)))/2)
 		}
 		if dims.Size.Y == 0 {
 			dims.Size.Y = h
 		}
 		return dims
 	})
-	if a.findFocusWait {
-		gtx.Execute(key.FocusCmd{Tag: &a.findEd})
-		a.findFocusWait = false
-	}
 	return inner
 }
 
@@ -465,7 +503,7 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 	fillRect(gtx.Ops, image.Rectangle{Max: size}, colBackground)
 	topOffset := gtx.Dp(unit.Dp(52))
 	if a.findOpen {
-		topOffset += gtx.Dp(unit.Dp(52))
+		topOffset += gtx.Dp(unit.Dp(findBarHeightDp))
 	}
 	// Window-space rectangle of the viewport, used to tell clicks inside the
 	// document from clicks on the menu, outline or status bar. With the
@@ -556,6 +594,8 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 			forceIdx = a.pendingScrollBlock
 		}
 		a.blockRects = a.blockRects[:0]
+		a.linkRects = a.linkRects[:0]
+		a.taskRects = a.taskRects[:0]
 		a.editRect = image.Rectangle{}
 		scrollAdjust := 0
 		for i := range a.doc.Blocks {
@@ -657,6 +697,8 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 		}
 	} else {
 		a.blockRects = a.blockRects[:0]
+		a.linkRects = a.linkRects[:0]
+		a.taskRects = a.taskRects[:0]
 		a.contentH = 0
 		a.layoutWelcome(gtx, size)
 	}
@@ -664,6 +706,7 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 	area.Pop()
 
 	if a.docOpen && a.contentH > size.Y {
+		trackTop := gtx.Dp(unit.Dp(8))
 		track := size.Y - gtx.Dp(unit.Dp(16))
 		thumb := size.Y * size.Y / a.contentH
 		if thumb < gtx.Dp(unit.Dp(34)) {
@@ -676,9 +719,29 @@ func (a *App) layoutViewport(gtx layout.Context) layout.Dimensions {
 		if denom < 1 {
 			denom = 1
 		}
-		ty := gtx.Dp(unit.Dp(8)) + (track-thumb)*a.scroll/denom
+		ratioScroll := clamp(a.scroll, 0, denom)
+		ty := trackTop + (track-thumb)*ratioScroll/denom
 		x := size.X - gtx.Dp(unit.Dp(9))
-		fillRRect(gtx.Ops, image.Rect(x, ty, x+gtx.Dp(unit.Dp(4)), ty+thumb), 2, colBorder)
+		barColor := colBorder
+		if a.scrollBarDrag {
+			barColor = colAccent
+		}
+		fillRRect(gtx.Ops, image.Rect(x, ty, x+gtx.Dp(unit.Dp(4)), ty+thumb), 2, barColor)
+
+		a.scrollTrackTop = trackTop
+		a.scrollTrackH = track
+		a.scrollThumbH = thumb
+		a.scrollMax = denom
+		a.scrollBarHit = image.Rect(size.X-gtx.Dp(unit.Dp(15)), 0, size.X, size.Y)
+		a.scrollBarThumb = image.Rect(x-gtx.Dp(unit.Dp(7)), ty, x+gtx.Dp(unit.Dp(11)), ty+thumb)
+	} else {
+		a.scrollTrackTop = 0
+		a.scrollTrackH = 0
+		a.scrollThumbH = 0
+		a.scrollMax = 0
+		a.scrollBarHit = image.Rectangle{}
+		a.scrollBarThumb = image.Rectangle{}
+		a.scrollBarDrag = false
 	}
 
 	// Pointer handling happens after layout so the hit rectangles are current.
@@ -699,7 +762,7 @@ func (a *App) layoutWelcome(gtx layout.Context, size image.Point) {
 	if cardW < 260 {
 		cardW = size.X - gtx.Dp(unit.Dp(16))
 	}
-	cardH := gtx.Dp(unit.Dp(286))
+	cardH := gtx.Dp(unit.Dp(316))
 	x := (size.X - cardW) / 2
 	y := (size.Y - cardH) / 2
 	if y < gtx.Dp(unit.Dp(18)) {
@@ -716,8 +779,9 @@ func (a *App) layoutWelcome(gtx layout.Context, size image.Point) {
 
 	a.drawLabel(gtx, "SailMark", textStyle{size: unit.Sp(30), bold: true, color: colText}, x+pad, y+pad+gtx.Dp(unit.Dp(62)))
 	a.drawLabel(gtx, "轻量、专注的 Markdown 编辑器", textStyle{size: unit.Sp(14.5), color: colTextMuted}, x+pad, y+pad+gtx.Dp(unit.Dp(104)))
-	a.drawLabel(gtx, "打开文件后，双击任意段落即可编辑；拖动可选择文本，Ctrl+C 复制纯文本。", textStyle{size: unit.Sp(13), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(132)))
-	a.drawLabel(gtx, "Ctrl+O 打开  ·  Ctrl+S 保存  ·  Ctrl+F 查找  ·  Ctrl+T 目录  ·  Ctrl+C 复制", textStyle{size: unit.Sp(12.5), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(154)))
+	a.drawLabel(gtx, "双击段落即可编辑；拖动可选择文本，Ctrl+C 复制纯文本。", textStyle{size: unit.Sp(13), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(132)))
+	a.drawLabel(gtx, "Ctrl+单击链接可打开 · 点击任务复选框可切换 · PageUp/PageDown 翻页", textStyle{size: unit.Sp(12.5), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(154)))
+	a.drawLabel(gtx, "Ctrl+O 打开 · Ctrl+N 新建 · Ctrl+S 保存 · Ctrl+Shift+S 另存为 · Ctrl+F 查找", textStyle{size: unit.Sp(12.5), color: colTextFaint}, x+pad, y+pad+gtx.Dp(unit.Dp(176)))
 
 	btnW := gtx.Dp(unit.Dp(188))
 	btnH := gtx.Dp(unit.Dp(40))
@@ -725,6 +789,9 @@ func (a *App) layoutWelcome(gtx layout.Context, size image.Point) {
 	by := y + cardH - pad - btnH
 	if !a.dialogBusy && a.welcomeOpen.Clicked(gtx) {
 		a.requestOpen()
+	}
+	if !a.dialogBusy && a.welcomeNew.Clicked(gtx) {
+		a.requestNew()
 	}
 	o := op.Offset(image.Pt(bx, by)).Push(gtx.Ops)
 	c := gtx
@@ -737,6 +804,25 @@ func (a *App) layoutWelcome(gtx layout.Context, size image.Point) {
 		})
 		call := m.Stop()
 		fillRRect(gtx.Ops, image.Rect(0, 0, btnW, btnH), gtx.Dp(unit.Dp(8)), colAccent)
+		call.Add(gtx.Ops)
+		return dims
+	})
+	o.Pop()
+
+	newW := gtx.Dp(unit.Dp(150))
+	nx := bx + btnW + gtx.Dp(unit.Dp(12))
+	o = op.Offset(image.Pt(nx, by)).Push(gtx.Ops)
+	c = gtx
+	c.Constraints.Min = image.Pt(newW, btnH)
+	c.Constraints.Max = image.Pt(newW, btnH)
+	a.welcomeNew.Layout(c, func(gtx layout.Context) layout.Dimensions {
+		m := op.Record(gtx.Ops)
+		dims := layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return a.labelNow(gtx, "新建空白文档", textStyle{size: unit.Sp(14), bold: true, color: colText})
+		})
+		call := m.Stop()
+		fillRRect(gtx.Ops, image.Rect(0, 0, newW, btnH), gtx.Dp(unit.Dp(8)), colBorder)
+		fillRRect(gtx.Ops, image.Rect(1, 1, newW-1, btnH-1), gtx.Dp(unit.Dp(7)), colSurfaceAlt)
 		call.Add(gtx.Ops)
 		return dims
 	})

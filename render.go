@@ -275,6 +275,12 @@ func (a *App) layoutRich(gtx layout.Context, idx int, plain string, segs []inlin
 		off.Pop()
 		if tok.style.Link {
 			fillRect(gtx.Ops, image.Rect(x, yTop+dims.Size.Y-2, x+dims.Size.X, yTop+dims.Size.Y-1), withAlpha(colLink, 0x80))
+			if idx >= 0 && tok.style.URL != "" {
+				a.linkRects = append(a.linkRects, linkHit{
+					rect: image.Rect(org.X+x, org.Y+lineTop, org.X+x+dims.Size.X, org.Y+lineTop+lineH),
+					url:  tok.style.URL,
+				})
+			}
 		}
 		if tok.style.Strike {
 			yy := yTop + dims.Size.Y/2
@@ -596,6 +602,13 @@ func (a *App) layoutList(gtx layout.Context, b *Block, idx int, width int, match
 		box := gtx.Dp(unit.Dp(14))
 		by := top + (contentH-box)/2
 		bx := markerX
+		if idx >= 0 {
+			hitPad := gtx.Dp(unit.Dp(4))
+			a.taskRects = append(a.taskRects, taskHit{
+				rect:  image.Rect(org.X+bx-hitPad, org.Y+by-hitPad, org.X+bx+box+hitPad, org.Y+by+box+hitPad),
+				block: idx,
+			})
+		}
 		if ld.Task == 1 {
 			fillRRect(gtx.Ops, image.Rect(bx, by, bx+box, by+box), 3, colAccent)
 			// A simple white check mark.

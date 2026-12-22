@@ -237,6 +237,157 @@ func TestSplitBlockPreservesGaps(t *testing.T) {
 	}
 }
 
+func TestInlineLinkURLStyles(t *testing.T) {
+	_, segs := parseInlineSegs("[one](https://a.example) and [two](https://b.example) plus <https://c.example>")
+	urls := map[string]bool{}
+	linkSegs := 0
+	for _, s := range segs {
+		if !s.Style.Link {
+			continue
+		}
+		linkSegs++
+		if s.Style.URL == "" {
+			t.Fatalf("link segment has no URL: %+v", s)
+		}
+		urls[s.Style.URL] = true
+	}
+	for _, want := range []string{"https://a.example", "https://b.example", "https://c.example"} {
+		if !urls[want] {
+			t.Fatalf("missing link URL %q in %+v", want, segs)
+		}
+	}
+	if linkSegs < 3 {
+		t.Fatalf("adjacent links should keep separate styles, got %d link segments", linkSegs)
+	}
+	_, mailSegs := parseInlineSegs("<me@example.com>")
+	foundMail := false
+	for _, s := range mailSegs {
+		if s.Style.URL == "mailto:me@example.com" {
+			foundMail = true
+		}
+	}
+	if !foundMail {
+		t.Fatalf("autolink email URL not resolved: %+v", mailSegs)
+	}
+}
+
+func TestToggleTaskRaw(t *testing.T) {
+	cases := []struct {
+		raw    string
+		want   string
+		wantOK bool
+	}{
+		{"- [ ] todo", "- [x] todo", true},
+		{"- [x] done", "- [ ] done", true},
+		{"* [X] upper", "* [ ] upper", true},
+		{"1. [ ] numbered", "1. [x] numbered", true},
+		{"  - [ ] indented\n    continuation", "  - [x] indented\n    continuation", true},
+		{"- plain item", "- plain item", false},
+		{"paragraph [ ] text", "paragraph [ ] text", false},
+	}
+	for _, c := range cases {
+		got, ok := toggleTaskRaw(c.raw)
+		if ok != c.wantOK || got != c.want {
+			t.Fatalf("toggleTaskRaw(%q) = %q, %v; want %q, %v", c.raw, got, ok, c.want, c.wantOK)
+		}
+	}
+	doc := parseDocument("- [ ] task\n")
+	if doc.Blocks[0].Display.List == nil || doc.Blocks[0].Display.List.Task != 0 {
+		t.Fatalf("task display = %#v", doc.Blocks[0].Display.List)
+	}
+	raw, _ := toggleTaskRaw(doc.Blocks[0].Raw)
+	doc.splitBlock(0, raw)
+	if doc.Blocks[0].Display.List == nil || doc.Blocks[0].Display.List.Task != 1 {
+		t.Fatalf("toggled task display = %#v", doc.Blocks[0].Display.List)
+	}
+}
+
+func runeIndex(s, sub string) int {
+	i := strings.Index(s, sub)
+	if i < 0 {
+		return -1
+	}
+	return runeCount(s[:i])
+}
+
+func TestReplaceBlockMatches(t *testing.T) {
+	cases := []struct {
+		name      string
+		src       string
+		needle    string
+		replace   string
+		wantStart bool
+		want      string
+	}{
+		{"bold", "Hello **world**", "world", "there", true, "Hello **there**"},
+		{"inline code", "run `old` now", "old", "new", true, "run `new` now"},
+		{"link", "see [text](https://example.com) here", "text", "new", true, "see [new](https://example.com) here"},
+		{"heading", "# Title", "Title", "New", true, "# New"},
+		{"quote", "> quoted text", "quoted", "new", true, "> new text"},
+		{"list task", "- [ ] remove me", "remove", "keep", true, "- [ ] keep me"},
+		{"code", "```go\nfmt.Println(1)\n```", "Println", "Print", true, "```go\nfmt.Print(1)\n```"},
+		{"table", "| A | B |\n| --- | --- |\n| C | D |", "C", "CC", true, "| A | B |\n| --- | --- |\n| CC | D |"},
+		{"delete", "Hello **world**", "world", "", true, "Hello ****"},
+	}
+	for _, c := range cases {
+		doc := parseDocument(c.src)
+		b := doc.Blocks[0]
+		start := runeIndex(b.Display.Plain, c.needle)
+		if start < 0 {
+			t.Fatalf("%s: needle %q not found in %q", c.name, c.needle, b.Display.Plain)
+		}
+		m := findMatch{Block: 0, Start: start, End: start + runeCount(c.needle)}
+		got, count := replaceBlockMatches(b, []findMatch{m}, c.replace)
+		if c.wantStart {
+			if count != 1 {
+				t.Fatalf("%s: count = %d, want 1 (got %q)", c.name, count, got)
+			}
+			if got != c.want {
+				t.Fatalf("%s: got %q, want %q", c.name, got, c.want)
+			}
+		}
+	}
+}
+
+func TestReplaceAcrossInlineFormatting(t *testing.T) {
+	doc := parseDocument("Hello **world**")
+	b := doc.Blocks[0]
+	start := runeIndex(b.Display.Plain, "lo wo")
+	m := findMatch{Block: 0, Start: start, End: start + runeCount("lo wo")}
+	got, count := replaceBlockMatches(b, []findMatch{m}, "X")
+	if count != 1 {
+		t.Fatalf("count = %d, want 1", count)
+	}
+	if got != "HelX**rld**" {
+		t.Fatalf("got %q, want %q", got, "HelX**rld**")
+	}
+	// The rewritten source must still parse to the expected plain text.
+	reparsed := parseDocument(got)
+	if plain := reparsed.Blocks[0].Display.Plain; plain != "HelXrld" {
+		t.Fatalf("reparsed plain = %q, want %q", plain, "HelXrld")
+	}
+}
+
+func TestReplaceBlockMatchesAllInBlock(t *testing.T) {
+	doc := parseDocument("foo **foo** foo")
+	b := doc.Blocks[0]
+	var matches []findMatch
+	runes := []rune(b.Display.Plain)
+	needle := []rune("foo")
+	for i := 0; i+len(needle) <= len(runes); i++ {
+		if string(runes[i:i+len(needle)]) == "foo" {
+			matches = append(matches, findMatch{Block: 0, Start: i, End: i + len(needle)})
+		}
+	}
+	if len(matches) != 3 {
+		t.Fatalf("matches = %d", len(matches))
+	}
+	got, count := replaceBlockMatches(b, matches, "bar")
+	if count != 3 || got != "bar **bar** bar" {
+		t.Fatalf("got %q count %d", got, count)
+	}
+}
+
 func TestDialogOpenResult(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + string(os.PathSeparator) + "note.md"
