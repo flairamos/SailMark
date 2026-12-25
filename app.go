@@ -422,8 +422,8 @@ func (a *App) handleShortcuts(gtx layout.Context) {
 	// While a text input is focused, undo/redo and navigation keys belong to
 	// that widget. The global filters are omitted so the event is not consumed
 	// before the editor sees it.
-	textFocused := a.editIdx >= 0 ||
-		(a.findOpen && (gtx.Source.Focused(&a.findEd) || gtx.Source.Focused(&a.replaceEd)))
+	findFocused := a.findOpen && (gtx.Source.Focused(&a.findEd) || gtx.Source.Focused(&a.replaceEd))
+	textFocused := a.editIdx >= 0 || findFocused
 	filters := []event.Filter{
 		key.Filter{Name: "O", Required: key.ModShortcut},
 		key.Filter{Name: "S", Required: key.ModShortcut},
@@ -437,9 +437,13 @@ func (a *App) handleShortcuts(gtx layout.Context) {
 		key.Filter{Name: key.NameEscape},
 		key.Filter{Name: key.NameReturn, Required: key.ModCtrl},
 	}
+	if !findFocused {
+		// Copy is handled globally so both the rendered view and the source
+		// editor get a consistent clipboard path regardless of editor focus.
+		filters = append(filters, key.Filter{Name: "C", Required: key.ModShortcut})
+	}
 	if !textFocused {
 		filters = append(filters,
-			key.Filter{Name: "C", Required: key.ModShortcut},
 			key.Filter{Name: "Z", Required: key.ModShortcut},
 			key.Filter{Name: "Z", Required: key.ModShortcut, Optional: key.ModShift},
 			key.Filter{Name: "Y", Required: key.ModShortcut},
@@ -486,8 +490,9 @@ func (a *App) handleShortcuts(gtx layout.Context) {
 		case "T":
 			a.toggleTOC()
 		case "C":
-			// The block editor handles its own copy while editing.
-			if a.editIdx < 0 {
+			if a.editIdx >= 0 {
+				a.copyEditorSelection(gtx)
+			} else {
 				a.copySelection(gtx)
 			}
 		case "Z":
@@ -1926,9 +1931,22 @@ func (a *App) selectedText() string {
 	return sb.String()
 }
 
-// copySelection writes the selected plain text to the clipboard.
+// copySelection writes the selected rendered text to the clipboard as plain
+// text, without any Markdown markup.
 func (a *App) copySelection(gtx layout.Context) bool {
-	text := a.selectedText()
+	return a.copyText(gtx, a.selectedText())
+}
+
+// copyEditorSelection writes the selected raw Markdown source to the
+// clipboard, preserving markup exactly as it appears in the editor.
+func (a *App) copyEditorSelection(gtx layout.Context) bool {
+	if a.editIdx < 0 {
+		return false
+	}
+	return a.copyText(gtx, a.blockEditor.SelectedText())
+}
+
+func (a *App) copyText(gtx layout.Context, text string) bool {
 	if text == "" {
 		return false
 	}
